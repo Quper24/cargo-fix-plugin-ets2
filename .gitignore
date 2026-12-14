@@ -11,6 +11,7 @@
 *.log
 game.log.txt
 game.crash.txt
+CargoControl-installation.ini
 
 /vendor/download-*/
 __pycache__/

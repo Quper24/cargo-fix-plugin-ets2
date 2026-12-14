@@ -7,7 +7,7 @@
 namespace interface_language {
 enum class Choice { Auto, Russian, English, Polish, Czech, German, Spanish, Italian, Lithuanian, Estonian,
                     Belarusian, Ukrainian, Latvian, Kazakh, Kyrgyz, Uzbek, Azerbaijani, Romanian, Portuguese, Count };
-inline constexpr unsigned short GlyphRanges[]={0x20,0x2af,0x400,0x52f,0x1e00,0x1eff,0x2000,0x206f,0x20ac,0x20ac,0x2116,0x2116,0};
+inline constexpr unsigned short GlyphRanges[]={0x20,0x2af,0x400,0x52f,0x1e00,0x1eff,0x2000,0x206f,0x20ac,0x20ac,0x2116,0x2116,0x2192,0x2192,0};
 inline constexpr const char* Codes[]={"auto","ru","en","pl","cs","de","es","it","lt","et","be","uk","lv","kk","ky","uz","az","ro","pt"};
 inline constexpr const char* Names[]={"Auto","Русский","English","Polski","Čeština","Deutsch","Español","Italiano",
     "Lietuvių","Eesti","Беларуская","Українська","Latviešu","Қазақша","Кыргызча","O‘zbekcha","Azərbaycanca","Română","Português"};

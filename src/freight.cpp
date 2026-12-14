@@ -220,7 +220,6 @@ void Reset() { refresh.work.Cancel();cooldown.Reset(); }
 void Cancel(){refresh.work.Cancel();manual_company=0;}
 bool Busy(){return refresh.work.Active();}
 void Tick(std::uintptr_t economy){Step(economy);}
-void PrepareForDriving() {}
 void Request(std::uintptr_t economy) {
     if (!initialized) {
         notifications::Show(notifications::Translate(L"FreightDisabled",

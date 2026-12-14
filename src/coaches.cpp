@@ -13,6 +13,7 @@
 #include <atomic>
 #include <array>
 #include <cstring>
+#include <cstdio>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -177,12 +178,12 @@ void Scan(std::uintptr_t economy){
     if(log)log(("Coaches catalog: stations="+std::to_string(stops.size())).c_str());
 }
 bool Queue(const Request& request){
-    if(!ValidRoute(request.stops))return false;
+    if(!ValidDeparture(request.departure)||!ValidRoute(request.stops))return false;
     std::lock_guard<std::mutex> lock(mutex);if(pending)return false;pending=request;return true;
 }
 void Create(std::uintptr_t economy){
     std::optional<Request> request;{std::lock_guard<std::mutex> lock(mutex);request=std::move(pending);pending.reset();}
-    if(!Content(economy)||!request||request->session!=epoch||!ValidRoute(request->stops)){
+    if(!Content(economy)||!request||request->session!=epoch||!ValidDeparture(request->departure)||!ValidRoute(request->stops)){
         Message("Read the Coaches session again.","Повторно считайте сессию Coaches.");return;
     }
     const auto settings=Get<std::uintptr_t>(economy+0x1d58);
@@ -242,12 +243,19 @@ void Create(std::uintptr_t economy){
             valid=Get<std::uint64_t>(data+(i-1)*16)==name[0]&&Get<std::uint64_t>(data+(i-1)*16+8)==name[1];
         }
     }
+    // The verified Coaches offer stores departure_time_of_day as minutes.
+    // Override the generated value only on the new, unpublished offer.
+    if(valid){
+        const unsigned minutes=static_cast<unsigned>(request->departure);
+        Put<unsigned>(offer+0xe8,minutes);
+        valid=Get<unsigned>(offer+0xe8)==minutes;
+    }
     std::size_t slot=0;
     for(std::size_t i=0;i<offers->count;++i)if(Get<unsigned>(offers->data[i]+0x10)==0){slot=i;break;}
     if(!valid||!Install(economy,from,slot,offer)){
         Release(offer,offers->vtable);Message("The coach route was rejected. Existing offers were preserved.","Не удалось создать рейс. Прежние предложения сохранены.");return;
     }
-    if(log)log(("Coaches manual offer installed: points="+std::to_string(ordered.size())+", slot="+std::to_string(slot)+", source="+request->stops.front()).c_str());
+    if(log)log(("Coaches manual offer installed: points="+std::to_string(ordered.size())+", slot="+std::to_string(slot)+", departure_minutes="+std::to_string(Get<unsigned>(offer+0xe8))+", source="+request->stops.front()).c_str());
     Message("Coach route created. Choose it at the departure station in the appropriate bus market.","Рейс создан. Выберите его на станции отправления на рынке для своего или предоставленного автобуса.");
 }
 void Refresh(std::uintptr_t economy){
@@ -307,6 +315,7 @@ void Draw(float scale,bool russian){
         route=state->preview_route;
 #endif
     }
+    ImGui::Spacing();
     ImGui::Text(tr("Stations: %zu  |  Route: %zu / 24","Станций: %zu  |  Маршрут: %zu из 24"),state->stops.size(),route.size());
     std::vector<controls::Choice> station_choices;
     for(const auto& stop:state->stops)
@@ -317,22 +326,65 @@ void Draw(float scale,bool russian){
     if(ImGui::Button(tr("Add stop","Добавить"),{160*scale,28*scale})){route.push_back(selected);selected.clear();}ImGui::EndDisabled();
     controls::Hint(route.size()>=MaxPoints?tr("Maximum: 24 points. Remove a stop to add another.","Максимум 24 точки. Удалите остановку, чтобы добавить другую."):tr("The first point is departure; the last is the final stop.","Первая точка - отправление, последняя - конечная остановка."));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,{10*scale,8*scale});
-    ImGui::BeginChild("coach-route",{0,120*scale},true,ImGuiWindowFlags_AlwaysUseWindowPadding);
+    ImGui::PushStyleColor(ImGuiCol_ChildBg,ImGui::GetStyleColorVec4(ImGuiCol_FrameBgHovered));
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding,10*scale);
+    ImGui::BeginChild("coach-route",{0,std::clamp(ImGui::GetContentRegionAvail().y-128*scale,155*scale,325*scale)},true,ImGuiWindowFlags_AlwaysUseWindowPadding);
     if(route.empty())ImGui::TextWrapped("%s",tr("Choose a station and click Add. Add departure first, then stops in travel order; the last point is the destination.","Выберите станцию и нажмите «Добавить». Сначала отправление, затем остановки по порядку; последняя точка станет конечной."));
     int remove=-1,move=-1,delta=0;
     for(std::size_t i=0;i<route.size();++i){
+        if(i>0)ImGui::Separator();
         std::string label=route[i];for(const auto& stop:state->stops)if(stop.id==route[i]){label=stop.name;break;}
         ImGui::PushID(static_cast<int>(i));
-        ImGui::BeginDisabled(i==0);if(ImGui::Button("^",{28*scale,26*scale})){move=static_cast<int>(i);delta=-1;}ImGui::EndDisabled();controls::Hint(tr("Move earlier","Переместить раньше"));ImGui::SameLine();
-        ImGui::BeginDisabled(i+1==route.size());if(ImGui::Button("v",{28*scale,26*scale})){move=static_cast<int>(i);delta=1;}ImGui::EndDisabled();controls::Hint(tr("Move later","Переместить позже"));ImGui::SameLine();
-        if(ImGui::Button(tr("Remove","Удалить"),{76*scale,26*scale}))remove=static_cast<int>(i);ImGui::SameLine();
-        ImGui::AlignTextToFramePadding();ImGui::TextWrapped("%zu. %s%s",i+1,label.c_str(),i==0?tr(" - departure"," - отправление"):i+1==route.size()?tr(" - final stop"," - конечная"):"");ImGui::PopID();
+        const float row=ImGui::GetCursorPosY();
+        const float actions=ImGui::GetCursorPosX()+ImGui::GetContentRegionAvail().x-224*scale;
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(ImGui::GetStyleColorVec4(ImGuiCol_CheckMark),"%02zu",i+1);
+        ImGui::SameLine();
+        ImGui::PushTextWrapPos(actions-10*scale);
+        ImGui::TextWrapped("%s%s",label.c_str(),i==0?tr(" - departure"," - отправление"):i+1==route.size()?tr(" - final stop"," - конечная"):"");
+        ImGui::PopTextWrapPos();
+        const float after=ImGui::GetCursorPosY();
+        ImGui::SetCursorPos({actions,row});
+        auto arrow=[&](const char* id,int direction,bool enabled){
+            ImGui::BeginDisabled(!enabled);
+            if(ImGui::ArrowButton(id,direction<0?ImGuiDir_Up:ImGuiDir_Down)){move=static_cast<int>(i);delta=direction;}
+            ImGui::EndDisabled();
+            controls::Hint(direction<0?tr("Move earlier","Переместить раньше"):tr("Move later","Переместить позже"));
+            ImGui::SameLine();
+        };
+        arrow("##up",-1,i>0);
+        arrow("##down",1,i+1<route.size());
+        if(ImGui::Button(tr("Remove","Удалить"),{-1,ImGui::GetFrameHeight()}))remove=static_cast<int>(i);
+        if(after>ImGui::GetCursorPosY())ImGui::SetCursorPosY(after);
+        ImGui::PopID();
     }
     if(remove>=0)route.erase(route.begin()+remove);
     else if(move>=0)std::swap(route[move],route[move+delta]);
-    ImGui::EndChild();ImGui::PopStyleVar();
-    const bool valid=ValidRoute(route);
-    if(controls::PrimaryButton(tr("Create coach route","Создать автобусный рейс"),{270*scale,36*scale},valid)&&Queue({state->session,route}))overlay_ui::Request(10);
+    ImGui::EndChild();ImGui::PopStyleVar(2);ImGui::PopStyleColor();
+    ImGui::Spacing();
+    static int hour=DefaultDeparture/60,minute=DefaultDeparture%60;
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(tr("Departure (game time)","Отправление по игровому времени"));
+    auto select_time=[&](const char* id,int& current,int limit){
+        char text[4];
+        std::snprintf(text,sizeof(text),"%02d",current);
+        ImGui::SetNextItemWidth(66*scale);
+        if(ImGui::BeginCombo(id,text,ImGuiComboFlags_HeightRegular)){
+            for(int i=0;i<limit;++i){
+                std::snprintf(text,sizeof(text),"%02d",i);
+                if(ImGui::Selectable(text,current==i))current=i;
+                if(current==i)ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+        }
+    };
+    ImGui::SameLine();
+    select_time("##coach-hour",hour,24);
+    ImGui::SameLine(0,4*scale);ImGui::TextUnformatted(":");ImGui::SameLine(0,4*scale);
+    select_time("##coach-minute",minute,60);
+    const int departure=DepartureMinutes(hour,minute);
+    const bool valid=ValidRoute(route) && ValidDeparture(departure);
+    if(controls::PrimaryButton(tr("Create coach route","Создать автобусный рейс"),{270*scale,36*scale},valid)&&Queue({state->session,route,departure}))overlay_ui::Request(10);
     if(!valid)controls::Hint(tr("Add at least two different stations: departure and destination.","Добавьте минимум две разные станции: отправление и назначение."));
     ImGui::SameLine();
     ImGui::BeginDisabled(route.empty());

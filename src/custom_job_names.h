@@ -16,6 +16,19 @@ inline std::uintptr_t CityRegion(const Reader& reader,std::uintptr_t pools,std::
        parts.size()!=3 || parts[0]!="country" || parts[1]!="data" || parts[2]!=id)return 0;
     return candidate;
 }
+inline std::string IsoCountryCode(const Reader& reader,std::uintptr_t country) {
+    // The country_data schema stores iso_country_code as a token at 0x80.
+    std::uint64_t token=0;
+    if(!country || country>UINTPTR_MAX-0x88 || !Read(reader,country+0x80,token)) return {};
+    auto code=DecodeToken(token);
+    if(code.size()!=3 || code.find_first_not_of("abcdefghijklmnopqrstuvwxyz")!=std::string::npos) return {};
+    for(auto& letter:code)letter=static_cast<char>(letter-'a'+'A');
+    return code;
+}
+inline std::string DisplayCountryCode(const Reader& reader,std::uintptr_t country,const std::string& region) {
+    auto code=IsoCountryCode(reader,country);
+    return code.empty() ? CountryCodeFromRegion(region) : code;
+}
 // The native string interface used by the game's fixed-size stack buffers.
 // Its real vtable is resolved/validated from the game's localization function.
 struct NativeNameBuffer {

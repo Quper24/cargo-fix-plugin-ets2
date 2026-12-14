@@ -6,6 +6,7 @@
 #include "localization.h"
 #ifdef CARGO_CONTROL_CUSTOM_JOBS
 #include "delivery_time.h"
+#include "shared_jobs.h"
 #endif
 #include <cstring>
 #include <mutex>
@@ -22,11 +23,26 @@ bool was_ready = false;
 Logger log = nullptr;
 Availability availability = Availability::UnsupportedCode;
 CatalogNameCode name_code{};
+SkillLayout skill_layout{};
 bool creation_supported=false;
 bool american=false;
 std::atomic<bool> trailer_connected{false};
 RequestQueue creation_queue;
-std::uintptr_t last_trailer=UINTPTR_MAX;
+struct DistanceRequest {
+    std::uint64_t session;
+    std::string origin,destination;
+    std::optional<creation::RouteDistance> result;
+};
+std::optional<DistanceRequest> distance_request;
+// Only the simulation thread owns native addresses. UI receives km by catalog index.
+std::vector<std::uintptr_t> depot_addresses;
+DepotIndex depot_index;
+struct OriginQuery {
+    std::uint64_t session;
+    std::size_t slot;
+    std::shared_ptr<const DepotDistances> result;
+};
+std::optional<OriginQuery> origin_query;
 std::atomic<bool> refresh_trailer{false};
 std::unique_ptr<CatalogScan> scan;
 std::shared_ptr<View> scan_view;
@@ -43,7 +59,6 @@ void UpdateTrailerCargos(View& next,std::uintptr_t economy){
 #ifdef CARGO_CONTROL_CUSTOM_JOBS
     const auto started=GetTickCount64();
     next.trailer_cargos=creation::ReadTrailerCargos(economy,pools,next.catalog);
-    last_trailer=creation::TrailerIdentity(economy);
     if(log)log(("Owned-trailer cargo filter: status="+std::to_string(static_cast<int>(next.trailer_cargos.status))+
         ", cargos="+std::to_string(next.trailer_cargos.cargos.size())+", elapsed_ms="+std::to_string(GetTickCount64()-started)+".").c_str());
 #else
@@ -61,6 +76,7 @@ void Initialize(std::uintptr_t base, std::size_t image_size, Logger logger) {
     std::uint32_t rva = 0;
     std::string reason;
     if (ResolveCatalogPools(reinterpret_cast<const unsigned char*>(module), image_size, rva, reason)) {
+        skill_layout=ResolveSkillLayout(reinterpret_cast<const unsigned char*>(module),image_size);
         pools = module + rva; availability = Availability::Ready;
         if (log) log("Session catalog code/flow checks passed; executable hash and patch/build version do not gate compatibility.");
     }
@@ -75,9 +91,10 @@ void Initialize(std::uintptr_t base, std::size_t image_size, Logger logger) {
     Reset();
 }
 void Reset() {
+    depot_addresses.clear();depot_index.clear();
     scan.reset();scan_view.reset();scan_economy=0;
     last_economy = 0; was_ready = false;
-    last_trailer=UINTPTR_MAX;refresh_trailer=false;
+    refresh_trailer=false;
     auto next = std::make_shared<View>(); next->session = ++session; next->supported = pools != 0;
     next->availability = availability;next->american=american;
     next->names_supported = name_code.localize != 0;
@@ -85,28 +102,88 @@ void Reset() {
 #ifdef CARGO_CONTROL_CUSTOM_JOBS
     next->delivery_time_supported=delivery_time::Available();
 #endif
-    std::lock_guard<std::mutex> lock(mutex);creation_queue.Clear();view=std::move(next);
+    std::lock_guard<std::mutex> lock(mutex);creation_queue.Clear();origin_query.reset();distance_request.reset();view=std::move(next);
 }
+
+std::optional<creation::RouteDistance> PreviewDistance(std::uint64_t session_token,const std::string& origin,const std::string& destination) {
+    std::lock_guard<std::mutex> lock(mutex);
+    if(!view->scanned || !view->creation_supported || view->session!=session_token ||
+       origin.empty() || destination.empty() || origin==destination)return {};
+    if(!distance_request || distance_request->session!=session_token ||
+       distance_request->origin!=origin || distance_request->destination!=destination)
+        distance_request=DistanceRequest{session_token,origin,destination,{}};
+    return distance_request->result;
+}
+
+std::shared_ptr<const DepotDistances> DistancesFrom(std::uint64_t token,const Company& origin){
+    std::lock_guard<std::mutex> lock(mutex);
+    if(!view->scanned || view->session!=token || !view->creation_supported)return {};
+    if(!origin_query || origin_query->session!=token || origin_query->slot!=origin.slot)
+        origin_query=OriginQuery{token,origin.slot,{}};
+    return origin_query->result;
+}
+
 void Observe(std::uintptr_t economy, bool ready) {
     if ((scan&&(!ready||economy!=scan_economy))||(was_ready&&(!ready||economy!=last_economy))) Reset();
+    const bool became_ready = ready && !was_ready;
     was_ready = ready; last_economy = ready ? economy : 0;
 #ifdef CARGO_CONTROL_CUSTOM_JOBS
-    if(ready && creation_supported){
-        const auto current=Snapshot();
-        const auto identity=creation::TrailerIdentity(economy);
-        const bool attached=trailer_connected && identity;
-        const bool refresh=current->scanned && (refresh_trailer.exchange(false) || identity!=last_trailer);
-        if(current->owned_trailer_attached!=attached || refresh){
-            auto next=std::make_shared<View>(*current);next->owned_trailer_attached=attached;
-            if(refresh)UpdateTrailerCargos(*next,economy);
-            Publish(std::move(next));
-        }
-
+    if (!ready || !creation_supported) return;
+    std::optional<OriginQuery> query;
+    std::optional<DistanceRequest> route;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if(origin_query && !origin_query->result && view->scanned && view->session==origin_query->session)
+            query=origin_query;
+        if(distance_request && !distance_request->result && view->scanned && view->session==distance_request->session)
+            route=distance_request;
     }
+    if(query){
+        const auto start=std::chrono::steady_clock::now();
+        std::vector<std::uintptr_t> live;
+        DepotDistances km;
+        if(query->slot<depot_addresses.size() && PointerList(Memory,economy,0x28,1000000,live) && live==depot_addresses)
+            km=ReadOutgoing(Memory,live[query->slot],depot_index);
+        const auto us=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-start).count();
+        if(log)log(("Outgoing routes: known="+std::to_string(std::count_if(km.begin(),km.end(),[](auto n){return n!=0;}))+
+                    ", elapsed_us="+std::to_string(us)).c_str());
+        std::lock_guard<std::mutex> lock(mutex);
+        if(origin_query && origin_query->session==query->session && origin_query->slot==query->slot)
+            origin_query->result=std::make_shared<const DepotDistances>(std::move(km));
+    }
+    if(route) {
+        const auto result=creation::ReadDistance(economy,pools,route->origin,route->destination);
+        std::lock_guard<std::mutex> lock(mutex);
+        if(distance_request && distance_request->session==route->session &&
+           distance_request->origin==route->origin && distance_request->destination==route->destination)
+            distance_request->result=result;
+    }
+    const bool refresh = refresh_trailer.exchange(false);
+    if (!became_ready && !refresh) return;
+    const auto current = Snapshot();
+    const bool attached = OwnedTrailerAttached(economy);
+    if (!current->scanned && current->owned_trailer_attached == attached) return;
+    auto next = std::make_shared<View>(*current);
+    if(skill_layout.driver) next->driver_skills=ReadDriverSkills(Memory,economy);
+    if(skill_layout.distance) next->distance_skill=ReadDistanceSkill(Memory,economy);
+    next->owned_trailer_attached = attached;
+    if (next->scanned) UpdateTrailerCargos(*next,economy);
+    Publish(std::move(next));
 #endif
 }
 void RefreshTrailerCargos(){refresh_trailer=true;}
-void SetTrailerConnected(bool connected){trailer_connected=connected;}
+bool SetTrailerConnected(bool connected) {
+    if (trailer_connected.exchange(connected) == connected) return false;
+    RefreshTrailerCargos();
+    return true;
+}
+bool OwnedTrailerAttached(std::uintptr_t economy) {
+#ifdef CARGO_CONTROL_CUSTOM_JOBS
+    return trailer_connected && creation::TrailerIdentity(economy) != 0;
+#else
+    return false;
+#endif
+}
 bool RoadTripOnly(std::uintptr_t company){std::vector<std::string> parts;return pools && UnitName(Memory,pools,company,parts) && parts.size()==4 && RoadTripOnlyDepot(Memory,company,parts[2]);}
 void Scan(std::uintptr_t economy) {
     if (last_economy && last_economy != economy) Reset();
@@ -123,7 +200,7 @@ void Scan(std::uintptr_t economy) {
     auto cache=std::make_shared<std::map<std::pair<LabelKind,std::uintptr_t>,std::string>>();
     LabelReader labels;
     if (name_code.localize) labels = [cache](LabelKind kind,std::uintptr_t object) -> std::string {
-        if (kind == LabelKind::City || kind == LabelKind::Region || kind == LabelKind::RegionId) {
+        if (kind == LabelKind::City || kind == LabelKind::Region || kind == LabelKind::RegionId || kind == LabelKind::CountryCode) {
             if (!object || object>UINTPTR_MAX-0x118) return {};
             std::uintptr_t city = 0;
             if (!Read(Memory,object+0x100,city)) return {};
@@ -137,6 +214,13 @@ void Scan(std::uintptr_t economy) {
                 std::string region_id;
                 object=CityRegion(Memory,pools,city,region_id);
                 if(kind==LabelKind::RegionId)return region_id;
+                if(kind==LabelKind::CountryCode){
+                    if(!object)return CountryCodeFromRegion(region_id);
+                    const auto key=std::make_pair(kind,object);
+                    const auto known=cache->find(key);
+                    if(known!=cache->end()) return known->second;
+                    return cache->emplace(key,DisplayCountryCode(Memory,object,region_id)).first->second;
+                }
             }
         }
         if (!LiveUnit(Memory,object)) return {};
@@ -165,7 +249,15 @@ void Scan(std::uintptr_t economy) {
     };
     if(!pools){next->error="The session catalog code is incompatible or ambiguous.";Publish(next);return;}
     scan=std::make_unique<CatalogScan>();scan_view=next;scan_economy=economy;scan_started=GetTickCount64();
-    scan->Begin(Memory,economy,pools,std::move(labels));
+    if(skill_layout.driver) next->driver_skills=ReadDriverSkills(Memory,economy);
+    if(skill_layout.distance) next->distance_skill=ReadDistanceSkill(Memory,economy);
+    if(log){
+        const auto& skill=next->distance_skill;
+        log(("Distance skill: rank="+(skill.count?std::to_string(skill.rank):"unknown")+
+             ", limits="+std::to_string(skill.count)+", current_km="+
+             (skill.rank<skill.count?std::to_string(skill.km[skill.rank]):"n/a")).c_str());
+    }
+    scan->Begin(Memory,economy,pools,std::move(labels),skill_layout.cargo);
     Publish(std::make_shared<View>(*next));
     if(log)log(("Session catalog scan started in frame batches: companies="+std::to_string(scan->Total())+".").c_str());
 }
@@ -181,7 +273,14 @@ void TickScan(std::uintptr_t economy){
         if(std::chrono::steady_clock::now()-started>=std::chrono::milliseconds(4))break;
     }
     if(scan->Active())return;
+    depot_addresses=scan->TakeAddresses();
     auto next=std::move(scan_view);next->error=scan->Error();next->scanned=next->error.empty();next->catalog=scan->Take();
+    depot_index.clear();
+    depot_index.reserve(next->catalog.companies.size());
+    for(std::size_t i=0;i<next->catalog.companies.size();++i){
+        const auto slot=next->catalog.companies[i].slot;
+        if(slot<depot_addresses.size())depot_index.emplace(depot_addresses[slot],i);
+    }
     if(log)log(("Session catalog unique definitions: company="+std::to_string(scan->CompanyDefinitions())+
         ", cargo="+std::to_string(scan->CargoDefinitions())+", elapsed_ms="+std::to_string(GetTickCount64()-scan_started)+".").c_str());
     scan.reset();scan_economy=0;
@@ -193,7 +292,8 @@ void TickScan(std::uintptr_t economy){
         if(next->catalog.excluded_road_trip)log(("Excluded Road Trip-only depots: "+std::to_string(next->catalog.excluded_road_trip)+".").c_str());
         if (next->names_supported) log(("Session display names: unresolved occurrences="+std::to_string(next->catalog.label_fallbacks)+".").c_str());
     }
-    if(next->scanned){refresh_trailer=false;UpdateTrailerCargos(*next,economy);}
+    next->owned_trailer_attached = OwnedTrailerAttached(economy);
+    if(next->scanned)UpdateTrailerCargos(*next,economy);
     Publish(std::move(next));
 }
 std::shared_ptr<const View> Snapshot() { std::lock_guard<std::mutex> lock(mutex); return view; }
@@ -211,20 +311,43 @@ bool QueueCreation(const JobRequest& request){
         (request.market!=Market::OwnedTrailer || (view->owned_trailer_attached && view->trailer_cargos.Allows(request.cargo))) && creation_queue.Push(request);
 }
 void CancelCreation(){std::lock_guard<std::mutex> lock(mutex);creation_queue.Clear();}
-CreateResult ExecuteCreation(std::uintptr_t economy){
+CreateResult ExecuteCreation(std::uintptr_t economy,std::uint64_t* receipt){
     std::optional<JobRequest> request;
     {std::lock_guard<std::mutex> lock(mutex);request=creation_queue.Take();}
     if(!request)return {};
+    if(receipt)*receipt=request->receipt;
     CreateResult result{CreateStatus::Cancelled,request->market};
     if(!was_ready || economy!=last_economy)result.status=CreateStatus::NotReady;
     else if(request->session!=session)result.status=CreateStatus::Cancelled;
     else if(!creation_supported)result.status=CreateStatus::Unsupported;
-    else if(request->market==Market::OwnedTrailer && !Snapshot()->owned_trailer_attached)result.status=CreateStatus::TrailerRequired;
+    else if(request->market==Market::OwnedTrailer && !OwnedTrailerAttached(economy))result.status=CreateStatus::TrailerRequired;
 #ifdef CARGO_CONTROL_CUSTOM_JOBS
     else result=creation::Execute(economy,pools,*request);
 #endif
     const auto current=Snapshot();
-    if(current->session==request->session){auto next=std::make_shared<View>(*current);next->has_creation_result=true;next->creation_result=result;Publish(std::move(next));}
+    if(current->session==request->session){
+#ifdef CARGO_CONTROL_CUSTOM_JOBS
+        if(result.status==CreateStatus::Created){
+            try{
+                auto depot=[&](const std::string& id){
+                    for(const auto& d:current->catalog.companies)if(d.id==id)
+                        return (d.city_name.empty()?d.city:d.city_name)+" / "+(d.name.empty()?d.id:d.name);
+                    return id;
+                };
+                auto cargo=request->cargo;
+                for(const auto& c:current->catalog.cargos)if(c.id==cargo){cargo=c.name;break;}
+                int km=0;
+                if(auto d=PreviewDistance(request->session,request->origin,request->destination))km=d->approximate?-int(d->km):int(d->km);
+                shared_jobs::RecordOrder(depot(request->origin)+" → "+depot(request->destination),cargo,current->american,km);
+            }catch(...){}
+        }
+#endif
+        auto next=std::make_shared<View>(*current);
+        next->has_creation_result=true;
+        next->creation_result=result;
+        next->creation_receipt=request->receipt;
+        Publish(std::move(next));
+    }
     if(log){const auto message="Custom job request completed: status="+std::to_string(static_cast<int>(result.status))+", source="+request->origin+", cargo="+request->cargo+", destination="+request->destination+".";log(message.c_str());}
     return result;
 }

@@ -1,6 +1,7 @@
 #pragma once
 #include "custom_job_catalog.h"
 #include <optional>
+#include <unordered_map>
 
 namespace custom_jobs {
 enum class Market { Freight, OwnedTrailer };
@@ -11,6 +12,7 @@ struct JobRequest {
     bool allow_replace=true;
     bool delivery_time_x4=false;
     bool all_cargos=false;
+    std::uint64_t receipt=0;
 };
 enum class CreateStatus {
     Created, AlreadyPresent, Unsupported, NotReady, Cancelled, InvalidSelection,
@@ -29,6 +31,47 @@ struct DirectRouteRow {
     std::uint32_t reserved=0;
 };
 static_assert(sizeof(DirectRouteRow)==16);
+inline double DisplayDistance(double km,bool american) {
+    return american ? km/1.609344 : km;
+}
+inline unsigned DisplayDistanceRounded(unsigned km,bool american) {
+    return static_cast<unsigned>(DisplayDistance(km,american)+.5);
+}
+struct DistanceBounds {
+    unsigned minimum=0,maximum=65535;
+    bool american=false;
+    unsigned skill_maximum_km=65535;
+    bool Allows(unsigned km) const {
+        const auto displayed=DisplayDistanceRounded(km,american);
+        return km && km<=skill_maximum_km && displayed>=minimum && displayed<=maximum;
+    }
+};
+using DepotDistances=std::vector<std::uint16_t>;
+using DepotIndex=std::unordered_map<std::uintptr_t,std::size_t>;
+// One outgoing table, read in batches. Reverse routes and synthetic distances
+// are not reliable enough for filtering.
+inline DepotDistances ReadOutgoing(const Reader& read,std::uintptr_t company,const DepotIndex& index){
+    std::uintptr_t rows=0;
+    std::uint64_t count=0;
+    if(!company || company>UINTPTR_MAX-0x30 || !Read(read,company+0x20,rows) ||
+       !Read(read,company+0x28,count) || count>1000000 || !rows ||
+       rows>UINTPTR_MAX-count*sizeof(DirectRouteRow))return {};
+    DepotDistances distances(index.size());
+    std::array<DirectRouteRow,256> batch;
+    for(std::size_t i=0;i<count;){
+        const auto size=std::min<std::size_t>(batch.size(),count-i);
+        if(!read(rows+i*sizeof(DirectRouteRow),batch.data(),size*sizeof(DirectRouteRow)))return {};
+        for(std::size_t j=0;j<size;++j){
+            const auto& row=batch[j];
+            if(!row.distance || row.destination==company)continue;
+            const auto it=index.find(row.destination);
+            if(it!=index.end() && it->second<distances.size() && !distances[it->second])
+                distances[it->second]=row.distance;
+        }
+        i+=size;
+    }
+    return distances;
+}
 inline bool ReadDirectRoute(const Reader& read,std::uintptr_t company,std::uintptr_t destination,DirectRouteRow& result){
     result={};
     std::uintptr_t rows=0;std::uint64_t count=0;

@@ -2,6 +2,7 @@
 #include "custom_job_events.h"
 #include "custom_trailer_cargos.h"
 #include <cstdio>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #define Check(value) do {if(!(value)){std::fprintf(stderr,"Creation check failed: %d\n",__LINE__);std::exit(1);}}while(0)
@@ -45,6 +46,26 @@ int main(){
     foreign.all_cargos=true;foreign.cargo="cargo.not_loaded";Check(!ValidSelection(catalog,foreign));
     foreign.cargo="cargo.mod_tank";foreign.destination=foreign.origin;Check(!ValidSelection(catalog,foreign));
     TrailerCargos trailer;
+    {
+        Catalog route=catalog;
+        auto& source=route.companies[0];
+        source.outgoing.push_back("cargo.mod_tank");
+        source.incoming={"cargo.salt"};
+        route.companies[1].incoming={"cargo.salt"};
+        route.companies[2].incoming={"cargo.mod_tank"};
+        route.companies[1].region=route.companies[2].region="poland";
+        Check(RouteCargos(route,&source,false,trailer,false,"y","poland","")==source.outgoing);
+        Check(RouteCargos(route,&source,false,trailer,false,"y","poland","",
+            [&](const Company& base){return base.id==route.companies[2].id;})==std::vector<std::string>{"cargo.mod_tank"});
+        Check(RouteCargos(route,&source,false,trailer,false,"y","poland",route.companies[2].id)==
+              std::vector<std::string>{"cargo.mod_tank"});
+        Check(RouteCargos(route,&source,false,trailer,false,"y","germany","").empty());
+        Check(RouteCargos(route,&source,false,trailer,false,"x","","").empty());
+        Check(RouteCargos(route,&source,false,trailer,true,"x","","").size()==2);
+        TrailerCargos attached{TrailerCargoStatus::Ready,{"cargo.mod_tank"}};
+        Check(RouteCargos(route,&source,true,attached,false,"y","poland",route.companies[1].id)==
+              std::vector<std::string>{"cargo.mod_tank"});
+    }
     Check(AvailableCargos(catalog,&catalog.companies[0],false,trailer).size()==1);
     Check(AvailableCargos(catalog,&catalog.companies[0],true,trailer).empty());
     Check(AvailableCargos(catalog,&catalog.companies[0],false,trailer,true).size()==2);
@@ -86,6 +107,44 @@ int main(){
     list.Put<std::uintptr_t>(0x720,0x800);list.Put<std::uint64_t>(0x728,2);
     const DirectRouteRow first{0xaaa,150,3,0x1234},second{0xbbb,250,UINT16_MAX,0x4321};
     list.Put(0x800,first);list.Put(0x810,second);
+    {
+        const DepotIndex index{{0xaaa,1},{0xbbb,0},{0xccc,2}};
+        const auto km=ReadOutgoing(list.read,0x700,index);
+        Check(km==DepotDistances({250,150,0}));
+        DistanceBounds bounds{150,250};
+        Check(bounds.Allows(150) && bounds.Allows(250) && !bounds.Allows(0));
+        Check(!bounds.Allows(149) && !bounds.Allows(251));
+        Check(DisplayDistanceRounded(161,true)==100 && DisplayDistanceRounded(161,false)==161);
+        const DistanceBounds miles{100,100,true};
+        Check(miles.Allows(161) && !miles.Allows(160) && !miles.Allows(162));
+        const DistanceBounds skill_cap{100,100,true,160};
+        Check(!skill_cap.Allows(161));
+        bounds.maximum=100;
+        Check(!bounds.Allows(120));
+        Check(ReadOutgoing(list.read,UINTPTR_MAX-8,index).empty());
+        constexpr unsigned n=6490;
+        List large;
+        large.bytes.resize(0x800+n*sizeof(DirectRouteRow));
+        large.Put<std::uintptr_t>(0x720,0x800);
+        large.Put<std::uint64_t>(0x728,n);
+        DepotIndex ids;
+        for(unsigned i=0;i<n;++i){
+            ids.emplace(0x10000+i*16,i);
+            large.Put(0x800+i*sizeof(DirectRouteRow),DirectRouteRow{0x10000+i*16,std::uint16_t(i%6000+1)});
+        }
+        std::vector<double> samples;
+        unsigned total=0;
+        for(unsigned pass=0;pass<101;++pass){
+            const auto start=std::chrono::steady_clock::now();
+            const auto result=ReadOutgoing(large.read,0x700,ids);
+            DistanceBounds filter{500,1500};
+            total+=std::count_if(result.begin(),result.end(),[&](unsigned km){return filter.Allows(km);});
+            samples.push_back(std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-start).count());
+        }
+        Check(total==101*1001);
+        std::sort(samples.begin(),samples.end());
+        std::printf("6490 outgoing rows + range filter: median %.1f us, p95 %.1f us\n",samples[50],samples[95]);
+    }
     DirectRouteRow route;
     Check(ReadDirectRoute(list.read,0x700,0xbbb,route));
     Check(route.destination==0xbbb && route.distance==250 && route.ferry==UINT16_MAX && route.reserved==0x4321);

@@ -4,9 +4,20 @@
 Cargo=0
 Freight=0
 
+; Automatic owned-trailer cargo: optimized (default), disabled, stock.
+; Manual cargo refresh remains available in all three modes.
+[Generation]
+OwnedTrailerMode=optimized
+
 ; Interface scale: 75-300 percent. Also adjustable in the menu; saved immediately.
 [Interface]
 ScalePercent=130
-; auto follows the game language: Russian for ru, English for all other languages.
-; Manual choices: ru, en.
+; auto follows a supported game language; otherwise English is used.
+; Manual choices: ru, en, pl, cs, de, es, it, lt, et, be, uk, lv,
+; kk, ky, uz, az, ro, pt.
 Language=auto
+
+; Shared freight orders work with these defaults even without this section.
+[SharedJobs]
+Enabled=1
+Server=https://logistic.qupersimulator.ru

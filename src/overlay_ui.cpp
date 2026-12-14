@@ -6,6 +6,7 @@
 #include "notification_lifetime.h"
 #include "operation_feedback.h"
 #include "menu_pointer.h"
+#include "menu_keyboard.h"
 #include "brand_palette.h"
 #include "plugin_version.h"
 #include "ui_controls.h"
@@ -15,8 +16,10 @@
 #endif
 #ifdef CARGO_CONTROL_CUSTOM_JOBS
 #include "custom_jobs_ui.h"
+#include "shared_jobs_ui.h"
 #endif
 #include <Windows.h>
+#include <commdlg.h>
 #include <d3d11.h>
 #include <dxgi.h>
 #include <wrl/client.h>
@@ -38,9 +41,29 @@ namespace {
 std::recursive_mutex mutex;
 std::atomic<bool> stopping{true};
 OperationFeedback operation;
+bool session_ready=false;
+bool menu_press_pending=false,diagnostic_key_down=false;
 bool busy_drawn=false,reopen_catalog=false;
 IDXGISwapChain* busy_chain=nullptr;
 int menu_page=0,reopen_page=1;
+enum class StartPage { Markets, Manual, Code, Convoys, Logistic, Buses, RoadTrip, Settings };
+StartPage startup=StartPage::Markets;
+bool AvailableStart(StartPage p){
+    switch(p){
+    case StartPage::Markets: case StartPage::Settings: return true;
+#ifdef CARGO_CONTROL_CUSTOM_JOBS
+    case StartPage::Manual:return true;
+    case StartPage::Code: case StartPage::Convoys: case StartPage::Logistic:return shared_jobs::Enabled();
+#ifdef CARGO_CONTROL_COACHES
+    case StartPage::Buses:return coaches::Visible();
+#endif
+#ifdef CARGO_CONTROL_ROAD_TRIP
+    case StartPage::RoadTrip:return road_trip::Visible();
+#endif
+#endif
+    default:return false;
+    }
+}
 std::uint64_t progress_done=0,progress_total=0;
 std::atomic<unsigned> callbacks{0};
 Logger logger = nullptr;
@@ -50,7 +73,7 @@ ImFont* font = nullptr;
 constexpr const ImWchar* interface_glyphs=interface_language::GlyphRanges;
 ComPtr<ID3D11Device> device;
 ComPtr<ID3D11DeviceContext> gpu;
-ComPtr<ID3D11ShaderResourceView> logo;
+ComPtr<ID3D11ShaderResourceView> logo,vtc_badge;
 HWND game = nullptr;
 // A later plugin can keep our procedure in its chain even after renderer shutdown.
 // Preserve each window's forwarding target independently of renderer lifetime.
@@ -84,19 +107,37 @@ std::uint64_t rendered = 0;
 std::atomic<std::uint64_t> present_calls{0}, input_calls{0};
 const ImVec4 accent{brand_palette::Red/255.f,brand_palette::Green/255.f,brand_palette::Blue/255.f,1};
 bool light_theme=false,theme_save_error=false;
+std::atomic<OwnedGenerationMode> generation_mode{OwnedGenerationMode::Optimized};
+bool generation_save_error=false;
+#ifdef CARGO_CONTROL_CUSTOM_JOBS
+bool shared_jobs_save_error=false;
+#endif
 ImU32 white=IM_COL32(255,255,255,255), muted=IM_COL32(200,200,200,255), green=IM_COL32(brand_palette::Red,brand_palette::Green,brand_palette::Blue,255);
 void ApplyTheme() {
     if(light_theme)ImGui::StyleColorsLight();else ImGui::StyleColorsDark();
     auto& colors=ImGui::GetStyle().Colors;
-    colors[ImGuiCol_WindowBg]=light_theme?ImVec4(.88f,.89f,.87f,1):ImVec4(.10f,.11f,.12f,1);
+    colors[ImGuiCol_WindowBg]=light_theme?ImVec4(.88f,.89f,.87f,1):ImVec4(16/255.f,19/255.f,16/255.f,1);
     colors[ImGuiCol_Border]=light_theme?ImVec4(.65f,.7f,.64f,1):ImVec4(.24f,.24f,.24f,1);
-    colors[ImGuiCol_Button]=light_theme?ImVec4(.67f,.72f,.65f,1):ImVec4(.09f,.09f,.09f,1);
-    colors[ImGuiCol_ButtonHovered]=light_theme?ImVec4(.59f,.67f,.56f,1):ImVec4(.19f,.19f,.19f,1);
+    colors[ImGuiCol_PopupBg].w=1.f;
+    colors[ImGuiCol_Button]=light_theme?ImVec4(.67f,.72f,.65f,1):ImVec4(.208f,.247f,.2f,1);
+    colors[ImGuiCol_ButtonHovered]=light_theme?ImVec4(.59f,.67f,.56f,1):ImVec4(.30f,.37f,.28f,1);
     colors[ImGuiCol_ButtonActive]=light_theme?ImVec4(.51f,.61f,.48f,1):ImVec4(.27f,.27f,.27f,1);
     colors[ImGuiCol_NavCursor]=accent;
+    if(!light_theme){
+        colors[ImGuiCol_Text]={.941f,.949f,.922f,1};
+        colors[ImGuiCol_TextDisabled]={.72f,.75f,.70f,1};
+        colors[ImGuiCol_FrameBg]={.08f,.098f,.08f,1};
+        colors[ImGuiCol_FrameBgHovered]={.153f,.18f,.149f,1};
+        colors[ImGuiCol_FrameBgActive]={.19f,.24f,.18f,1};
+        colors[ImGuiCol_PopupBg]={.09f,.106f,.09f,1};
+        colors[ImGuiCol_Header]={.17f,.224f,.145f,1};
+        colors[ImGuiCol_HeaderHovered]={.24f,.31f,.22f,1};
+        colors[ImGuiCol_HeaderActive]={.27f,.36f,.25f,1};
+        colors[ImGuiCol_CheckMark]=accent;
+    }
     colors[ImGuiCol_TextSelectedBg]={accent.x,accent.y,accent.z,.4f};
-    white=light_theme?IM_COL32(25,32,25,255):IM_COL32(255,255,255,255);
-    muted=light_theme?IM_COL32(75,85,75,255):IM_COL32(200,200,200,255);
+    white=light_theme?IM_COL32(25,32,25,255):IM_COL32(240,242,235,255);
+    muted=light_theme?IM_COL32(75,85,75,255):IM_COL32(183,191,180,255);
     green=light_theme?IM_COL32(48,105,40,255):IM_COL32(brand_palette::Red,brand_palette::Green,brand_palette::Blue,255);
 }
 void Log(const char* s) { if (logger) logger(s); }
@@ -113,11 +154,20 @@ struct ContextScope {
     ~ContextScope() { ImGui::SetCurrentContext(previous); }
 };
 void CloseMenu() {
+#ifdef CARGO_CONTROL_CUSTOM_JOBS
+    shared_jobs::SetMenuVisible(false);
+#endif
+    menu_press_pending=false;
     menu=false; capture=0; release_actions=true;
+#ifdef CARGO_CONTROL_CUSTOM_JOBS
+    shared_jobs::ui::CancelConfirmation();
+#endif
     if(context) { ContextScope scope;ImGui::GetIO().ClearInputMouse(); }
 }
 void OpenMenu() {
 #ifdef CARGO_CONTROL_CUSTOM_JOBS
+    shared_jobs::SetMenuVisible(true);
+    shared_jobs::CheckUpdate();
     custom_jobs::RefreshTrailerCargos();
 #endif
     menu=true; capture=0; error.clear(); draft_cargo=cargo; draft_freight=freight;draft_menu=menu_binding;
@@ -125,7 +175,51 @@ void OpenMenu() {
     ImGui::GetIO().ClearInputMouse();
     Log("Menu opened: relative DirectInput cursor enabled; system cursor position is ignored.");
 }
+#ifdef CARGO_CONTROL_CUSTOM_JOBS
+// Open on the window thread, outside the renderer lock. The owner is disabled by Windows.
+UINT LibraryMessage(){
+    static const UINT msg=RegisterWindowMessageW(L"Quper.CargoControl.LibraryPicker.v1");
+    return msg;
+}
+bool libraryDialog=false;
+void PickLibrary(HWND hwnd){
+    using namespace shared_jobs::ui;
+    bool save=false;
+    {
+        std::lock_guard<std::recursive_mutex> guard(mutex);
+        if(stopping || hwnd!=game || libraryDialog || !exchangeUI.posted)return;
+        exchangeUI.posted=false;
+        if(!menu||!exchangeUI.pick){exchangeUI.pick=false;return;}
+        libraryDialog=true;
+        save=exchangeUI.mode==ExchangeUI::Mode::Export;
+    }
+    wchar_t file[32768]{};
+    if(save){
+        SYSTEMTIME t{};GetLocalTime(&t);
+        swprintf_s(file,L"CargoControl_%02u.%02u.%04u.cclib",t.wDay,t.wMonth,t.wYear);
+    }
+    OPENFILENAMEW dialog{};
+    dialog.lStructSize=sizeof(dialog);dialog.hwndOwner=hwnd;
+    dialog.lpstrFilter=L"Cargo Control Library (*.cclib)\0*.cclib\0";
+    dialog.lpstrFile=file;dialog.nMaxFile=static_cast<DWORD>(std::size(file));dialog.lpstrDefExt=L"cclib";
+    dialog.Flags=OFN_EXPLORER|OFN_NOCHANGEDIR|OFN_PATHMUSTEXIST|OFN_HIDEREADONLY|
+                 (save?OFN_OVERWRITEPROMPT:OFN_FILEMUSTEXIST);
+    const auto ok=save?GetSaveFileNameW(&dialog):GetOpenFileNameW(&dialog);
+    const bool failed=!ok&&CommDlgExtendedError()!=0;
+    std::lock_guard<std::recursive_mutex> guard(mutex);
+    libraryDialog=false;
+    exchangeUI.pick=false;
+    if(!stopping && hwnd==game){
+        exchangeUI.failed=failed;
+        if(ok)exchangeUI.file=file;
+        if(context){ContextScope scope;ImGui::GetIO().ClearInputMouse();ImGui::GetIO().ClearInputKeys();}
+    }
+}
+#endif
 LRESULT CALLBACK WindowProc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
+#ifdef CARGO_CONTROL_CUSTOM_JOBS
+    if(msg>=0xC000 && msg==LibraryMessage()){PickLibrary(hwnd);return 0;}
+#endif
     WNDPROC previous = nullptr;
     {
         std::lock_guard<std::recursive_mutex> guard(mutex);
@@ -133,12 +227,27 @@ LRESULT CALLBACK WindowProc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
         if(found != window_procedures.end()) previous = found->second;
         if(context && !stopping && hwnd == game) {
             ContextScope scope;
+            // Preserve a short press between two Present calls. Only render thread toggles the menu.
+            if((msg==WM_KEYDOWN || msg==WM_SYSKEYDOWN) && w==(menu_binding&255) &&
+               !(l & (1L<<30)) && !menu_was_down && session_ready && !operation.Active() &&
+               !capture && GetForegroundWindow()==game){
+                const auto pressed=[](int key){return (GetKeyState(key)&0x8000)!=0;};
+                if(!pressed(VK_LWIN) && !pressed(VK_RWIN) &&
+                   hotkeys::Matches(menu_binding,true,pressed(VK_CONTROL),pressed(VK_SHIFT),pressed(VK_MENU)))
+                    menu_press_pending=true;
+            }
             const bool mouse_message=(msg>=WM_MOUSEFIRST && msg<=WM_MOUSELAST) || msg==WM_MOUSELEAVE || msg==WM_NCMOUSEMOVE || msg==WM_NCMOUSELEAVE;
             if(!(menu && mouse_message)) ImGui_ImplWin32_WndProcHandler(hwnd,msg,w,l);
             if(menu) {
-                if((msg>=WM_MOUSEFIRST && msg<=WM_MOUSELAST) || (msg>=WM_KEYFIRST && msg<=WM_KEYLAST) || msg==WM_CHAR) return 0;
+                if ((msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) || MenuConsumesKeyboardMessage(msg, w)) return 0;
             }
-            if(msg==WM_KILLFOCUS) CloseMenu();
+            if(msg==WM_KILLFOCUS
+#ifdef CARGO_CONTROL_CUSTOM_JOBS
+               && !libraryDialog
+#endif
+            ) {
+                CloseMenu();
+            }
         }
         if(msg == WM_NCDESTROY) window_procedures.erase(hwnd);
     }
@@ -159,7 +268,7 @@ void ReleaseRenderer() {
         if(ImGui::GetIO().BackendPlatformUserData) ImGui_ImplWin32_Shutdown();
         ImGui::DestroyContext(context); if(old!=context) ImGui::SetCurrentContext(old); context=nullptr;
     }
-    logo.Reset(); gpu.Reset(); device.Reset(); font=nullptr;controls::primary_font=nullptr;
+    vtc_badge.Reset();logo.Reset(); gpu.Reset(); device.Reset(); font=nullptr;controls::primary_font=nullptr;
 }
 bool LoadLogo() {
     constexpr int w=192,h=141;
@@ -187,6 +296,22 @@ bool StartRenderer(IDXGISwapChain* chain,const DXGI_SWAP_CHAIN_DESC& desc) {
         const bool system_font=font!=nullptr;
         if(!font) font=io.Fonts->AddFontDefault();
         io.FontDefault=font;io.FontGlobalScale=system_font?.5f:36.f/13.f;
+#ifdef CARGO_CONTROL_CUSTOM_JOBS
+        if(system_font) {
+            ImFontConfig fallback;
+            fallback.MergeMode=true;
+            fallback.DstFont=font;
+            fallback.RasterizerDensity=.5f;
+            const auto merge=[&](const wchar_t* name,const ImWchar* glyphs) {
+                const auto path=std::wstring(windows)+L"\\Fonts\\"+name;
+                if(GetFileAttributesW(path.c_str())!=INVALID_FILE_ATTRIBUTES)
+                    io.Fonts->AddFontFromFileTTF(Utf8(path).c_str(),72.f,&fallback,glyphs);
+            };
+            merge(L"malgun.ttf",io.Fonts->GetGlyphRangesKorean());
+            merge(L"msyh.ttc",io.Fonts->GetGlyphRangesChineseSimplifiedCommon());
+            merge(L"msgothic.ttc",io.Fonts->GetGlyphRangesJapanese());
+        }
+#endif
         font_path=Utf8(std::wstring(windows)+L"\\Fonts\\segoeuib.ttf");
         if(system_font)controls::primary_font=io.Fonts->AddFontFromFileTTF(font_path.c_str(),72.f,nullptr,interface_glyphs);
         if(!ImGui_ImplWin32_Init(desc.OutputWindow) || !ImGui_ImplDX11_Init(device.Get(),gpu.Get())) { ReleaseRenderer(); return false; }
@@ -224,14 +349,15 @@ std::string BindingName(WORD binding) {
     if(GetKeyNameTextW(flags,name,100))out+=Utf8(name);else out+=std::to_string(binding&255);return out;
 }
 void Poll(bool focused) {
+    const bool queued=std::exchange(menu_press_pending,false);
     const bool m=Held(menu_binding),a=Held(cargo),b=Held(freight);
-    if(operation.Active()){
+    if(!session_ready || operation.Active()){
         menu_was_down=m;cargo_down=a;freight_down=b;
         for(unsigned k=0;k<256;++k)keys[k]=Down(k);
         return;
     }
     if(focused) {
-        if(m&&!menu_was_down&&!(menu&&capture)) { if(menu)CloseMenu();else OpenMenu(); }
+        if((m||queued)&&!menu_was_down&&!(menu&&capture)) { if(menu)CloseMenu();else OpenMenu(); }
         else if(menu && Down(VK_ESCAPE) && !keys[VK_ESCAPE]) { if(capture)capture=0;else if(!ImGui::GetIO().WantTextInput&&!ImGui::IsPopupOpen("",ImGuiPopupFlags_AnyPopupId|ImGuiPopupFlags_AnyPopupLevel))CloseMenu(); }
         else if(menu && capture) {
             for(unsigned key=8;key<255;++key) if(Down(key)&&!keys[key]&&hotkeys::Valid(key)&&key!=VK_ESCAPE) {
@@ -250,18 +376,18 @@ void Poll(bool focused) {
 void DrawMenu(int preview_page = -1) {
     notifications::Tick();
     // Enlarge text and controls together, while keeping the entire menu on screen.
-    auto& io=ImGui::GetIO();const float scale=std::min(scale_percent/100.f,std::min((io.DisplaySize.x-24)/900,(io.DisplaySize.y-24)/660));
+    auto& io=ImGui::GetIO();const float scale=std::min(scale_percent/100.f,std::min((io.DisplaySize.x-24)/1136,(io.DisplaySize.y-24)/760));
     if(scale<=0)return;
     static ImVec2 last_display{};
     static float last_scale=0;
     const bool resized=last_display.x!=io.DisplaySize.x||last_display.y!=io.DisplaySize.y||last_scale!=scale;
     last_scale=scale;
     last_display=io.DisplaySize;
-    ImGui::SetNextWindowSize({900*scale,660*scale});
+    ImGui::SetNextWindowSize({1136*scale,760*scale});
     ImGui::SetNextWindowPos({io.DisplaySize.x/2,io.DisplaySize.y/2},resized?ImGuiCond_Always:ImGuiCond_Appearing,{.5f,.5f});
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,{0,0});
     ImGui::Begin("Cargo Control",nullptr,ImGuiWindowFlags_NoTitleBar|ImGuiWindowFlags_NoResize|ImGuiWindowFlags_NoCollapse|ImGuiWindowFlags_NoSavedSettings|ImGuiWindowFlags_NoScrollbar);
-    const auto origin=ImGui::GetWindowPos(); auto* draw=ImGui::GetWindowDrawList();
+    auto origin=ImGui::GetWindowPos(); auto* draw=ImGui::GetWindowDrawList();
     auto pos=[&](float x,float y){return ImVec2(origin.x+x*scale,origin.y+y*scale);};
     auto text=[&](float x,float y,float size,ImU32 color,const char* value){
         const float width=font->CalcTextSizeA(size,FLT_MAX,0,value).x;
@@ -269,8 +395,8 @@ void DrawMenu(int preview_page = -1) {
         if(width>available)size*=available/width;
         draw->AddText(font,size*scale,pos(x,y),color,value,nullptr,0);
     };
-    auto paragraph=[&](float x,float y,const char* value){draw->AddText(font,16*scale,pos(x,y),muted,value,nullptr,370*scale);};
-    auto card=[&](float x,float y,float w,float h){draw->AddRectFilled(pos(x,y),pos(x+w,y+h),(light_theme?IM_COL32(223,227,220,255):IM_COL32(35,38,41,255)),14*scale);draw->AddRect(pos(x,y),pos(x+w,y+h),(light_theme?IM_COL32(166,177,163,255):IM_COL32(65,69,73,255)),14*scale);};
+    auto paragraph=[&](float x,float y,const char* value){draw->AddText(font,16*scale,pos(x,y),muted,value,nullptr,772*scale);};
+    auto card=[&](float x,float y,float w,float h){draw->AddRectFilled(pos(x,y),pos(x+w,y+h),(light_theme?IM_COL32(223,227,220,255):IM_COL32(39,46,38,255)),14*scale);draw->AddRect(pos(x,y),pos(x+w,y+h),(light_theme?IM_COL32(166,177,163,255):IM_COL32(65,76,62,255)),14*scale);};
     auto button=[&](const char* label,float x,float y,float w,float h,bool primary=false){
         ImGui::SetCursorScreenPos(pos(x,y));ImGui::SetWindowFontScale(scale*.5f);
         if(primary && controls::primary_font)ImGui::PushFont(controls::primary_font);
@@ -282,39 +408,173 @@ void DrawMenu(int preview_page = -1) {
         bool hit=ImGui::Button(label,{w*scale,h*scale});if(primary)ImGui::PopStyleColor(4);ImGui::PopStyleVar(2);
         if(primary && controls::primary_font)ImGui::PopFont();return hit;
     };
-    int& page=menu_page;
-    const int visible_page=preview_page>=0?preview_page:page;
-    if(button(Tr("Markets", "Рынки"),32,136,164,40,visible_page==0)){page=0;capture=0;}
-    if(button(Tr("Settings","Настройки"),680,136,164,40,visible_page==4)){page=4;capture=0;}
-    text(32,25,14,green,"QUPER SIMULATOR");text(30,54,34,white,"Cargo Control");
-    text(32,108,17,muted,Tr("Your cargo market. Your rules.","Ваш рынок грузов. Ваши правила."));
-    if(logo)draw->AddImageRounded(static_cast<ImTextureID>(reinterpret_cast<std::uintptr_t>(logo.Get())),pos(710,23),pos(842,120),{0,0},{1,1},IM_COL32_WHITE,10*scale);
+    auto catalogStyle=[&]{
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,{10*scale,8*scale});
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,{8*scale,6*scale});
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding,7*scale);
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize,1.f);
+        ImGui::PushStyleColor(ImGuiCol_FrameBg,(light_theme?ImVec4(.97f,.98f,.96f,1):ImVec4(.065f,.081f,.065f,1)));
+        ImGui::PushStyleColor(ImGuiCol_FrameBgHovered,(light_theme?ImVec4(.8f,.86f,.78f,1):ImVec4(.153f,.18f,.149f,1)));
+        ImGui::PushStyleColor(ImGuiCol_FrameBgActive,(light_theme?ImVec4(.73f,.81f,.71f,1):ImVec4(.2f,.2f,.2f,1)));
+        ImGui::PushStyleColor(ImGuiCol_CheckMark,accent);
+        ImGui::PushStyleColor(ImGuiCol_Header,(light_theme?ImVec4(.75f,.86f,.71f,1):ImVec4(.2f,.3f,.18f,1)));
+        ImGui::PushStyleColor(ImGuiCol_HeaderHovered,(light_theme?ImVec4(.66f,.79f,.62f,1):ImVec4(.25f,.35f,.22f,1)));
+    };
+    int& page=preview_page>=0?preview_page:menu_page;
+    // The rail is independent of the scrolling page. Keep page-local coordinates in a 900-unit column.
+    draw->AddRectFilled(pos(0,0),pos(236,760),light_theme?IM_COL32(211,222,207,255):IM_COL32(23,27,23,255),12*scale,ImDrawFlags_RoundCornersLeft);
+    text(24,27,14,green,"QUPER SIMULATOR");
+    text(23,51,28,white,"Cargo Control");
+
+    text(24,710,14,muted,"v" CARGO_CONTROL_VERSION_TEXT);
+    const char* heading=Tr("Markets","Рынки");
+    auto nav=[&](int icon,float y,const char* label,bool selected,bool enabled=true){
+        ImGui::SetCursorScreenPos(pos(14,y));
+        ImGui::PushID(icon);
+        ImGui::BeginDisabled(!enabled);
+        bool clicked=ImGui::InvisibleButton("##nav",{208*scale,46*scale});
+        bool hover=ImGui::IsItemHovered();
+        ImGui::EndDisabled();
+        ImGui::PopID();
+        if(selected)heading=label;
+        if(selected||hover)draw->AddRectFilled(pos(14,y),pos(222,y+46),light_theme?IM_COL32(174,199,164,255):selected?IM_COL32(43,57,37,255):IM_COL32(39,46,38,255),8*scale);
+        if(selected)draw->AddRectFilled(pos(14,y+6),pos(18,y+40),green,2*scale);
+        const auto color=selected?green:enabled?white:muted;
+        const float size=std::min(17.f,158.f*17.f/std::max(1.f,font->CalcTextSizeA(17,FLT_MAX,0,label).x));
+        text(56,y+(46-size)/2,size,color,label);
+        auto pt=[&](float x,float v){return pos(37+x,y+23+v);};
+        auto line=[&](float a,float b,float c,float d){draw->AddLine(pt(a,b),pt(c,d),color,1.6f*scale);};
+        auto ring=[&](float a,float b,float r){draw->AddCircle(pt(a,b),r*scale,color,16,1.5f*scale);};
+        switch(icon){
+        case 0:line(-10,-8,-7,-8);line(-7,-8,-4,4);line(-4,4,7,4);line(7,4,9,-5);line(9,-5,-6,-5);ring(-3,8,1);ring(6,8,1);break;
+        case 1:line(-8,0,8,0);line(0,-8,0,8);break;
+        case 2:line(-5,-5,-10,0);line(-10,0,-5,5);line(5,-5,10,0);line(10,0,5,5);line(2,-8,-2,8);break;
+        case 3:ring(-3,-4,4);ring(6,-3,3);line(-10,7,-7,2);line(-7,2,1,2);line(1,2,4,7);line(5,2,8,2);line(8,2,10,6);break;
+        case 4:ring(0,-5,4);line(-8,8,-5,2);line(-5,2,5,2);line(5,2,8,8);break;
+        case 7:case 5:draw->AddRect(pt(-8,-8),pt(8,6),color,3*scale,0,1.6f*scale);line(-8,0,8,0);ring(-5,8,1);ring(5,8,1);break;
+        case 6:for(int i=-1;i<=1;i++){float x=i==0?4:-4;line(-9,6*i,x-2,6*i);line(x+2,6*i,9,6*i);ring(x,6*i,2);}break;
+        }
+        if(clicked)capture=0;
+        return clicked;
+    };
+    if(nav(0,112,Tr("Markets","Рынки"),page==0))page=0;
+#ifdef CARGO_CONTROL_CUSTOM_JOBS
+    text(24,180,15,muted,Tr("Jobs","Заказы"));
+    using JobPage=shared_jobs::ui::State::Page;
+    const bool online=shared_jobs::Enabled();
+    auto jobTab=[&](JobPage mode,float y,const char* label){
+        bool active=(!online||shared_jobs::ui::state.page==mode);
+        if(nav(1+static_cast<int>(mode),y,label,page==1&&active,!online||active||shared_jobs::ui::CanSwitchPage())){
+            if(online&&!active)shared_jobs::ui::SelectPage(mode);
+            page=1;
+        }
+    };
+    jobTab(JobPage::Manual,213,Tr("Create manually","Создать вручную"));
+    if(online){
+        jobTab(JobPage::Code,265,Tr("Receive by code","Получить по коду"));
+        jobTab(JobPage::Convoys,317,Tr("VTC convoys","Конвои ВТК"));
+        jobTab(JobPage::Logistic,369,Tr("For logisticians","Логисту"));
+    }
+#ifdef CARGO_CONTROL_COACHES
+    if(coaches::Visible()&&nav(5,447,Tr("Buses","Автобусы"),page==3))page=3;
+#endif
+#ifdef CARGO_CONTROL_ROAD_TRIP
+    float tripY=447;
+#ifdef CARGO_CONTROL_COACHES
+    if(coaches::Visible())tripY=496;
+#endif
+    if(road_trip::Visible()&&nav(7,tripY,"Road Trip",page==2))page=2;
+#endif
+#endif
+    if(nav(6,630,Tr("Settings","Настройки"),page==4))page=4;
+    origin.x+=236*scale;
+    const int visible_page=page;
+    float titleX=32;
+#ifdef CARGO_CONTROL_CUSTOM_JOBS
+    auto drawBadge=[&](const std::string& pixels){
+                static std::string cached;
+                if(pixels.size()!=64*64*4)return;
+                if(!vtc_badge||cached!=pixels){
+                    vtc_badge.Reset();
+                    D3D11_TEXTURE2D_DESC desc{};desc.Width=desc.Height=64;desc.MipLevels=desc.ArraySize=1;
+                    desc.Format=DXGI_FORMAT_R8G8B8A8_UNORM;desc.SampleDesc.Count=1;desc.Usage=D3D11_USAGE_IMMUTABLE;desc.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+                    D3D11_SUBRESOURCE_DATA data{pixels.data(),256,0};ComPtr<ID3D11Texture2D> texture;
+                    if(FAILED(device->CreateTexture2D(&desc,&data,&texture))||FAILED(device->CreateShaderResourceView(texture.Get(),nullptr,&vtc_badge)))return;
+                    cached=pixels;
+                }
+                draw->AddImage(static_cast<ImTextureID>(reinterpret_cast<std::uintptr_t>(vtc_badge.Get())),pos(26,3),pos(126,103));
+            };
+    if(page==1 && online){
+        const auto& ui=shared_jobs::ui::state;
+        const bool logistic=ui.page==JobPage::Logistic;
+        if(logistic||ui.page==JobPage::Convoys){
+            const auto& list=logistic?ui.managed_companies:ui.companies;
+            const auto& id=logistic?ui.managed_company:ui.company_id;
+            const auto company=std::find_if(list.begin(),list.end(),[&](const auto& c){return c.id==id;});
+            if(company!=list.end() && ui.badge_key==id+":"+std::to_string(company->logo_version) && ui.badge_pixels.size()==64*64*4){
+                drawBadge(ui.badge_pixels);titleX=142;
+            }
+            if(logistic && ui.section==shared_jobs::ui::State::Section::Plan && !ui.managing_convoys)heading=Tr("Timetable","Расписание");
+            if(logistic && ui.managing_convoys)heading=Tr("My convoys","Мои конвои");
+        }
+    }
+#endif
+    if(logo && titleX==32)draw->AddImageRounded(static_cast<ImTextureID>(reinterpret_cast<std::uintptr_t>(logo.Get())),pos(-168,548),pos(-68,622),{0,0},{1,1},IM_COL32_WHITE,8*scale);
+    text(titleX,27,std::min(30.f,(345.f-titleX)*30.f/std::max(1.f,font->CalcTextSizeA(30,FLT_MAX,0,heading).x)),white,heading);
+    float contentTop=titleX==32?87.f:112.f;
+#ifdef CARGO_CONTROL_CUSTOM_JOBS
+    if(menu && shared_jobs::Enabled()){
+        const auto& notice=shared_jobs::UpdateInfo(CARGO_CONTROL_VERSION_TEXT);
+        static std::string dismissed;
+        static std::time_t until=0;
+        if(!notice.version.empty()&&(dismissed!=notice.version||std::time(nullptr)>=until)){
+            const auto title=std::string(Tr("Update available: ","Новая версия: "))+notice.version;
+            contentTop=130;
+            text(352,28,18,green,title.c_str());
+            if(!notice.notes.empty()){
+                text(352,53,14,muted,Tr("Hover for details","Наведите для подробностей"));
+                if(ImGui::IsMouseHoveringRect(pos(350,25),pos(684,70))){
+                    ImGui::BeginTooltip();ImGui::PushTextWrapPos(420*scale);
+                    ImGui::TextUnformatted(notice.notes.c_str());ImGui::PopTextWrapPos();ImGui::EndTooltip();
+                }
+            }
+            if(button(Tr("Download","Скачать"),352,77,132,34,true))shared_jobs::OpenWebsite(notice.url);
+            if(button(Tr("Remind later","Напомнить позже"),492,77,174,34)){
+                dismissed=notice.version;until=std::time(nullptr)+86400;
+            }
+        }
+    }
+#endif
     if(button("X##top",850,18,30,30))CloseMenu();
     if(visible_page==4){
-        text(440,198,16,scale_save_error?IM_COL32(255,160,120,255):muted,
+        origin.y-=(contentTop==87?66.f:34.f)*scale;
+        card(16,177,868,109);
+        card(16,297,868,158);
+        card(16,468,868,180);
+        text(462,298,16,scale_save_error?IM_COL32(255,160,120,255):muted,
             scale_save_error?Tr("Could not save scale","Не удалось сохранить масштаб"):Tr("Interface scale","Масштаб интерфейса"));
         int next_scale=scale_percent;
         ImGui::BeginDisabled(scale_percent<=75);
-        if(button("-##scale",440,226,32,34))next_scale=std::max(75,scale_percent-10);
+        if(button("-##scale",462,322,32,34))next_scale=std::max(75,scale_percent-10);
         ImGui::EndDisabled();
         char scale_label[48]{};
         const int fitted=static_cast<int>(scale*100+.5f);
         if(fitted<scale_percent)std::snprintf(scale_label,sizeof(scale_label),"%d%% (%d%%)",scale_percent,fitted);
         else std::snprintf(scale_label,sizeof(scale_label),"%d%%",scale_percent);
-        text(482,234,18,white,scale_label);
+        text(504,330,18,white,scale_label);
         ImGui::BeginDisabled(scale_percent>=300);
-        if(button("+##scale",590,226,32,34))next_scale=std::min(300,scale_percent+10);
+        if(button("+##scale",612,322,32,34))next_scale=std::min(300,scale_percent+10);
         ImGui::EndDisabled();
-        if(button(Tr("Reset##scale","Сброс##scale"),632,226,68,34))next_scale=130;
+        if(button(Tr("Reset##scale","Сброс##scale"),654,322,90,34))next_scale=130;
         if(next_scale!=scale_percent)SetScalePercent(next_scale);
-        if(ImGui::IsMouseHoveringRect(pos(440,198),pos(700,260))){
+        if(ImGui::IsMouseHoveringRect(pos(462,298),pos(744,356))){
             ImGui::BeginTooltip();ImGui::SetWindowFontScale(scale*.5f);ImGui::PushTextWrapPos(360*scale);
             ImGui::TextUnformatted(Tr("75-300%. Applied and saved automatically. The value in parentheses is the scale that fits your screen.",
                 "75–300%. Применяется и сохраняется автоматически. В скобках — масштаб, который помещается на экране."));
             ImGui::PopTextWrapPos();ImGui::EndTooltip();
         }
-        text(440,270,16,muted,Tr("Interface language","Язык интерфейса"));
-        ImGui::SetCursorScreenPos(pos(440,299));ImGui::SetWindowFontScale(scale*.5f);
+        text(462,370,16,muted,Tr("Interface language","Язык интерфейса"));
+        ImGui::SetCursorScreenPos(pos(462,394));ImGui::SetWindowFontScale(scale*.5f);
         ImGui::SetNextItemWidth(260*scale);ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,{6*scale,3*scale});
         const auto language=notifications::Language();
         std::array<const char*,static_cast<unsigned>(interface_language::Choice::Count)> language_labels{};
@@ -331,89 +591,155 @@ void DrawMenu(int preview_page = -1) {
 #ifdef CARGO_CONTROL_CUSTOM_JOBS
 
 
-    if(button(Tr("Create job", "Создать заказ"),212,136,208,40,visible_page==1))page=1;
+
 #ifdef CARGO_CONTROL_COACHES
-    if(coaches::Visible()&&button(Tr("Buses","Автобусы"),436,136,164,40,visible_page==3))page=3;
+
     if((preview_page>=0?preview_page:page)==3&&coaches::Visible()){
-        ImGui::SetWindowFontScale(1.f);ImGui::SetCursorScreenPos(pos(32,194));
-        ImGui::BeginChild("coach-catalog",{836*scale,390*scale});
-        ImGui::PushStyleColor(ImGuiCol_FrameBg,(light_theme?ImVec4(.97f,.98f,.96f,1):ImVec4(.08f,.08f,.08f,1)));
-        ImGui::PushStyleColor(ImGuiCol_FrameBgHovered,(light_theme?ImVec4(.8f,.86f,.78f,1):ImVec4(.15f,.15f,.15f,1)));
-        ImGui::PushStyleColor(ImGuiCol_FrameBgActive,(light_theme?ImVec4(.73f,.81f,.71f,1):ImVec4(.2f,.2f,.2f,1)));
-        ImGui::PushStyleColor(ImGuiCol_CheckMark,accent);
-        ImGui::PushStyleColor(ImGuiCol_Header,(light_theme?ImVec4(.75f,.86f,.71f,1):ImVec4(.2f,.3f,.18f,1)));
-        ImGui::PushStyleColor(ImGuiCol_HeaderHovered,(light_theme?ImVec4(.66f,.79f,.62f,1):ImVec4(.25f,.35f,.22f,1)));
-        coaches::Draw(scale,notifications::Russian());ImGui::PopStyleColor(6);ImGui::EndChild();
-        text(32,632,13,muted,"v" CARGO_CONTROL_VERSION_TEXT);
-        if(button(Tr("Close","Закрыть"),734,588,138,44))CloseMenu();
+        shared_jobs::ui::CancelConfirmation();
+        ImGui::SetWindowFontScale(1.f);ImGui::SetCursorScreenPos(pos(32,contentTop));
+        ImGui::BeginChild("coach-catalog",{836*scale,(730-contentTop)*scale});
+        catalogStyle();
+        coaches::Draw(scale,notifications::Russian());ImGui::PopStyleColor(6);ImGui::PopStyleVar(4);ImGui::EndChild();
         ImGui::End();ImGui::PopStyleVar();return;
     }
 #endif
 #ifdef CARGO_CONTROL_ROAD_TRIP
-    if(road_trip::Visible()&&button("Road Trip",436,136,164,40,visible_page==2))page=2;
+
     if((preview_page>=0?preview_page:page)==2&&road_trip::Visible()){
-        ImGui::SetWindowFontScale(1.f);ImGui::SetCursorScreenPos(pos(32,194));
-        ImGui::BeginChild("road-trip-catalog",{836*scale,390*scale});
-        ImGui::PushStyleColor(ImGuiCol_FrameBg,(light_theme?ImVec4(.97f,.98f,.96f,1):ImVec4(.08f,.08f,.08f,1)));
-        ImGui::PushStyleColor(ImGuiCol_FrameBgHovered,(light_theme?ImVec4(.8f,.86f,.78f,1):ImVec4(.15f,.15f,.15f,1)));
-        ImGui::PushStyleColor(ImGuiCol_FrameBgActive,(light_theme?ImVec4(.73f,.81f,.71f,1):ImVec4(.2f,.2f,.2f,1)));
-        ImGui::PushStyleColor(ImGuiCol_CheckMark,accent);
-        ImGui::PushStyleColor(ImGuiCol_Header,(light_theme?ImVec4(.75f,.86f,.71f,1):ImVec4(.2f,.3f,.18f,1)));
-        ImGui::PushStyleColor(ImGuiCol_HeaderHovered,(light_theme?ImVec4(.66f,.79f,.62f,1):ImVec4(.25f,.35f,.22f,1)));
-        road_trip::Draw(scale,notifications::Russian());ImGui::PopStyleColor(6);ImGui::EndChild();
-        text(32,632,13,muted,"v" CARGO_CONTROL_VERSION_TEXT);
-        if(button(Tr("Close","Закрыть"),734,588,138,44))CloseMenu();
+        shared_jobs::ui::CancelConfirmation();
+        ImGui::SetWindowFontScale(1.f);ImGui::SetCursorScreenPos(pos(32,contentTop));
+        ImGui::BeginChild("road-trip-catalog",{836*scale,(730-contentTop)*scale});
+        catalogStyle();
+        road_trip::Draw(scale,notifications::Russian());ImGui::PopStyleColor(6);ImGui::PopStyleVar(4);ImGui::EndChild();
         ImGui::End();ImGui::PopStyleVar();return;
     }
 #endif
     if((preview_page >= 0 ? preview_page : page)==1) {
         ImGui::SetWindowFontScale(1.f); // Child font scaling must not multiply the header button scale.
-        ImGui::SetCursorScreenPos(pos(32,194));
-        ImGui::BeginChild("session-catalog",{836*scale,390*scale});
-        ImGui::PushStyleColor(ImGuiCol_FrameBg,(light_theme?ImVec4(.97f,.98f,.96f,1):ImVec4(.08f,.08f,.08f,1)));
-        ImGui::PushStyleColor(ImGuiCol_FrameBgHovered,(light_theme?ImVec4(.8f,.86f,.78f,1):ImVec4(.15f,.15f,.15f,1)));
-        ImGui::PushStyleColor(ImGuiCol_FrameBgActive,(light_theme?ImVec4(.73f,.81f,.71f,1):ImVec4(.2f,.2f,.2f,1)));
-        ImGui::PushStyleColor(ImGuiCol_CheckMark,accent);
-        ImGui::PushStyleColor(ImGuiCol_Header,(light_theme?ImVec4(.75f,.86f,.71f,1):ImVec4(.2f,.3f,.18f,1)));
-        ImGui::PushStyleColor(ImGuiCol_HeaderHovered,(light_theme?ImVec4(.66f,.79f,.62f,1):ImVec4(.25f,.35f,.22f,1)));
-        custom_jobs::DrawCatalog(scale,notifications::Russian(),[]{Request(3);CloseMenu();},[]{Request(4);CloseMenu();});
-        ImGui::PopStyleColor(6);
-        ImGui::EndChild();
-        text(32,632,13,muted,"v" CARGO_CONTROL_VERSION_TEXT);
-        if(button(Tr("Close","Закрыть"),734,588,138,44))CloseMenu();
+        ImGui::SetCursorScreenPos(pos(32,contentTop));
+        const int tab=shared_jobs::Enabled()?static_cast<int>(shared_jobs::ui::state.page):0;
+        ImGui::PushID(tab);
+        ImGui::BeginChild("session-catalog",{836*scale,(730-contentTop)*scale});
+        catalogStyle();
+        const auto scan=[] { Request(3); CloseMenu(); };
+        const auto create=[] { Request(4); CloseMenu(); };
+        const bool russian=notifications::Russian();
+        if(shared_jobs::Enabled()){
+            const auto view=custom_jobs::Snapshot();
+            ImGui::SetWindowFontScale(scale*.5f);
+            const auto jobs_page=shared_jobs::ui::DrawMode(*view,russian);
+            ImGui::Spacing();
+            if(jobs_page==shared_jobs::ui::State::Page::Logistic)
+                shared_jobs::ui::DrawLogistic(*view,scale,russian);
+            else if(jobs_page!=shared_jobs::ui::State::Page::Manual)
+                shared_jobs::ui::DrawImport(*view,scale,russian,scan,create);
+            else custom_jobs::DrawCatalog(scale,russian,scan,create);
+        } else custom_jobs::DrawCatalog(scale,russian,scan,create);
+        ImGui::PopStyleColor(6);ImGui::PopStyleVar(4);
+        ImGui::EndChild();ImGui::PopID();
         ImGui::End();ImGui::PopStyleVar();return;
     }
+    shared_jobs::ui::CancelConfirmation();
 #endif
-#ifdef CARGO_CONTROL_CUSTOM_JOBS
-    const float cards_y=194,cards_height=190,keyboard_y=410;
-#else
-    const float cards_y=156,cards_height=204,keyboard_y=385;
-#endif
+    const float cards_y=134,cards_height=216,keyboard_y=478;
     if(visible_page!=4){
-    card(28,cards_y,410,cards_height);card(462,cards_y,410,cards_height);
-    text(482,cards_y+20,23,white,Tr("Owned-trailer cargo","Грузы для прицепа"));
-    paragraph(482,cards_y+64,Tr("Replace current owned-trailer offers.\nUp to 5 new offers per company.","Заменить текущие грузы для прицепа.\nДо 5 новых предложений на компанию."));
-    text(48,cards_y+20,23,white,Tr("Freight & Quick jobs","Рынок и агентства"));
-    paragraph(48,cards_y+64,Tr("Refresh offers across all companies.\nExisting orders will be replaced.","Обновить предложения во всех компаниях.\nСуществующие заказы будут заменены."));
-    if(button(Tr("Refresh orders","Обновить заказы"),48,cards_y+cards_height-62,370,42,true)) { Request(2);CloseMenu(); }
+    card(32,cards_y,836,cards_height);card(32,cards_y+242,836,cards_height);
+    text(56,cards_y+242+20,23,white,Tr("Owned-trailer cargo","Грузы для прицепа"));
+    paragraph(56,cards_y+242+64,Tr("Replace current owned-trailer offers.\nUp to 5 new offers per company.","Заменить текущие грузы для прицепа.\nДо 5 новых предложений на компанию."));
+    text(56,cards_y+20,23,white,Tr("Freight & Quick jobs","Рынок и агентства"));
+    paragraph(56,cards_y+64,Tr("Refresh offers across all companies.\nExisting orders will be replaced.","Обновить предложения во всех компаниях.\nСуществующие заказы будут заменены."));
+    if(button(Tr("Refresh orders","Обновить заказы"),56,cards_y+cards_height-66,294,44,true)) { Request(2);CloseMenu(); }
     bool attached=false;
 #ifdef CARGO_CONTROL_CUSTOM_JOBS
     attached=custom_jobs::Snapshot()->owned_trailer_attached;
 #endif
     ImGui::BeginDisabled(!attached);
-    if(button(Tr("Refresh cargo","Обновить грузы"),482,cards_y+cards_height-62,370,42,attached)) { Request(1);CloseMenu(); }
+    if(button(Tr("Refresh cargo","Обновить грузы"),56,cards_y+242+cards_height-66,294,44,attached)) { Request(1);CloseMenu(); }
     if(ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled) && !attached)
         ImGui::SetTooltip("%s",Tr("Attach your own trailer to refresh its cargo.","Прицепите собственный прицеп для обновления грузов."));
     ImGui::EndDisabled();
-        text(32,632,13,muted,"v" CARGO_CONTROL_VERSION_TEXT);
-        if(button(Tr("Close","Закрыть"),734,588,138,44))CloseMenu();
         ImGui::End();ImGui::PopStyleVar();return;
     }
-    text(32,218,21,white,Tr("Appearance","Оформление"));
-    text(32,254,16,muted,Tr("Interface theme","Тема интерфейса"));
-    if(button(Tr("Dark","Тёмная"),32,284,164,40,!light_theme))SetLightTheme(false);
-    if(button(Tr("Light","Светлая"),212,284,164,40,light_theme))SetLightTheme(true);
-    if(theme_save_error)text(32,340,16,white,Tr("Could not save theme","Не удалось сохранить тему"));
+    text(32,194,21,white,Tr("Owned-trailer generation","Генерация грузов для своего прицепа"));
+    {
+        const char* names[]={Tr("Markets","Рынки"),Tr("Create manually","Создать вручную"),
+            Tr("Receive by code","Получить по коду"),Tr("VTC convoys","Конвои ВТК"),Tr("For logisticians","Логисту"),
+            Tr("Buses","Автобусы"),"Road Trip",Tr("Settings","Настройки")};
+        text(462,196,16,muted,Tr("Start screen","При запуске"));
+        ImGui::SetWindowFontScale(scale*.46f);
+        ImGui::SetCursorScreenPos(pos(606,188));
+        ImGui::SetNextItemWidth(262*scale);
+        const auto current=AvailableStart(startup)?startup:StartPage::Markets;
+        if(ImGui::BeginCombo("##start-page",names[static_cast<int>(current)])){
+            for(int i=0;i<static_cast<int>(std::size(names));++i){
+                const auto option=static_cast<StartPage>(i);
+                if(!AvailableStart(option))continue;
+                if(ImGui::Selectable(names[i],current==option)){
+                    if(WritePrivateProfileStringW(L"Interface",L"StartPage",std::to_wstring(i).c_str(),ini.c_str()))startup=option;
+                    else error=Tr("Could not save settings.","Не удалось сохранить настройки.");
+                }
+                if(current==option)ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+        }
+    }
+    auto generation_option=[&](const char* id,const char* label,float x,OwnedGenerationMode option,const char* hint){
+        bool selected=generation_mode.load()==option;
+        ImGui::SetCursorScreenPos(pos(x,228));ImGui::SetWindowFontScale(scale*16.f/36.f);
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,{4*scale,4*scale});
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding,4*scale);
+        ImGui::PushStyleColor(ImGuiCol_FrameBg,selected?accent:light_theme?ImVec4(.67f,.72f,.65f,1):ImVec4(.15f,.17f,.18f,1));
+        ImGui::PushStyleColor(ImGuiCol_FrameBgHovered,selected?accent:light_theme?ImVec4(.59f,.67f,.56f,1):ImVec4(.22f,.26f,.23f,1));
+        ImGui::PushStyleColor(ImGuiCol_FrameBgActive,selected?accent:light_theme?ImVec4(.51f,.61f,.48f,1):ImVec4(.28f,.33f,.28f,1));
+        ImGui::PushStyleColor(ImGuiCol_CheckMark,ImVec4(0,0,0,1));
+        ImGui::PushID(id);
+        // The entire label area is clickable; text is fitted to its own column.
+        const bool changed=ImGui::Checkbox("##option",&selected);
+        const auto box_end=ImGui::GetItemRectMax();
+        const float label_x=x+32,label_width=378;
+        const float width=font->CalcTextSizeA(16,FLT_MAX,0,label).x;
+        const float size=width>label_width?16*label_width/width:16;
+        draw->AddText(font,size*scale,pos(label_x,232),white,label);
+        ImGui::SetCursorScreenPos({box_end.x,origin.y+228*scale});
+        const bool label_clicked=ImGui::InvisibleButton("label",{(410*scale)-(box_end.x-pos(x,228).x),26*scale});
+        if(changed||label_clicked)SetGenerationMode((changed?selected:!selected)?option:OwnedGenerationMode::Stock);
+        if(ImGui::IsItemHovered()||ImGui::IsMouseHoveringRect(pos(x,228),pos(x+26,254))){
+            ImGui::BeginTooltip();ImGui::SetWindowFontScale(scale*.5f);ImGui::PushTextWrapPos(420*scale);
+            ImGui::TextUnformatted(hint);ImGui::PopTextWrapPos();ImGui::EndTooltip();
+        }
+        ImGui::PopID();ImGui::PopStyleColor(4);ImGui::PopStyleVar(2);
+    };
+    generation_option("optimized",Tr("Reduce freezes on large mod setups","Уменьшать фризы на большой сборке"),32,OwnedGenerationMode::Optimized,
+        Tr("One automatic cargo selection attempt per empty company. Live offers are preserved. Enabled by default.","Одна попытка автоматического подбора груза на пустую компанию. Неистёкшие предложения сохраняются. Включено по умолчанию."));
+    generation_option("disabled",Tr("Disable automatic owned-trailer cargo","Отключить автогенерацию грузов для прицепа"),462,OwnedGenerationMode::Disabled,
+        Tr("Stops automatic owned-trailer cargo generation. Existing offers expire normally. Manual Refresh cargo remains available.","Отключает автоматическую генерацию грузов для своего прицепа. Существующие предложения исчезают по сроку. Кнопка «Обновить грузы» продолжает работать."));
+    const auto mode=generation_mode.load();
+    text(32,262,14,generation_save_error?IM_COL32(255,160,120,255):muted,generation_save_error?
+        Tr("Could not save generation mode","Не удалось сохранить режим генерации"):
+        mode==OwnedGenerationMode::Stock?Tr("Both unchecked: standard game generation.","Обе галочки сняты: штатная генерация игры."):
+        mode==OwnedGenerationMode::Disabled?Tr("Automatic generation is off. Manual refresh is available.","Автогенерация отключена. Ручное обновление доступно."):
+        Tr("Freeze reduction is on. Manual refresh: up to 5 offers per company.","Защита от фризов включена. Вручную — до 5 грузов на компанию."));
+    draw->AddLine(pos(32,288),pos(872,288),light_theme?IM_COL32(166,177,163,255):IM_COL32(65,69,73,255),scale);
+    text(32,305,21,white,Tr("Appearance","Оформление"));
+    text(32,334,16,theme_save_error?IM_COL32(255,160,120,255):muted,
+        theme_save_error?Tr("Could not save theme","Не удалось сохранить тему"):Tr("Interface theme","Тема интерфейса"));
+    if(button(Tr("Dark","Тёмная"),32,358,164,40,!light_theme))SetLightTheme(false);
+    if(button(Tr("Light","Светлая"),212,358,164,40,light_theme))SetLightTheme(true);
+#ifdef CARGO_CONTROL_CUSTOM_JOBS
+    ImGui::SetCursorScreenPos(pos(32,402));ImGui::SetWindowFontScale(scale*.5f);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,{4*scale,2*scale});
+    ImGui::PushStyleColor(ImGuiCol_CheckMark,accent);
+    bool allow_shared_jobs=shared_jobs::EnabledInSettings();
+    if(ImGui::Checkbox(Tr("Share jobs by code","Обмен заказами по коду"),&allow_shared_jobs))
+        shared_jobs_save_error=!shared_jobs::SetEnabled(allow_shared_jobs);
+    ImGui::PopStyleColor();
+    ImGui::PopStyleVar();
+    if(shared_jobs_save_error){
+        ImGui::SameLine();ImGui::TextUnformatted("!");
+        if(ImGui::IsItemHovered())
+            ImGui::SetTooltip("%s",Tr("Could not save job sharing setting","Не удалось сохранить настройку обмена заказами"));
+    }
+#endif
     text(32,keyboard_y,21,white,Tr("Keyboard shortcuts","Горячие клавиши"));
     constexpr float columns[]={32,318,604};
     constexpr float field_width=172,control_gap=8,reset_width=88,control_height=38;
@@ -430,8 +756,8 @@ void DrawMenu(int preview_page = -1) {
     if(button(b.c_str(),columns[2],control_y,field_width,control_height))capture=2;
     if(button(Tr("Clear##cargo","Сброс##cargo"),columns[1]+field_width+control_gap,control_y,reset_width,control_height)){draft_cargo=0;capture=0;}
     if(button(Tr("Clear##freight","Сброс##freight"),columns[2]+field_width+control_gap,control_y,reset_width,control_height)){draft_freight=0;capture=0;}
-    text(32,keyboard_y+114,15,muted,Tr("Select a field and press a shortcut. Esc cancels input.","Выберите поле и нажмите сочетание. Esc отменяет ввод."));
-    const float warning_y=keyboard_y+138;
+    text(32,keyboard_y+108,15,muted,Tr("Select a field and press a shortcut. Esc cancels input.","Выберите поле и нажмите сочетание. Esc отменяет ввод."));
+    const float warning_y=keyboard_y+126;
     draw->AddRectFilled(pos(32,warning_y),pos(872,warning_y+32),(light_theme?IM_COL32(255,241,202,255):IM_COL32(32,27,17,255)),8*scale);
     text(46,warning_y+8,15,(light_theme?IM_COL32(110,73,12,255):IM_COL32(235,190,85,255)),Tr("Forgot your shortcut? Close the game and delete CargoControl.ini next to the DLL.","Забыли клавиши? Закройте игру и удалите CargoControl.ini рядом с DLL."));
     button("?##restore-shortcuts",838,warning_y+3,26,26);
@@ -441,16 +767,15 @@ void DrawMenu(int preview_page = -1) {
             "Закройте игру и удалите CargoControl.ini из bin/win_x64/plugins, рядом с DLL Cargo Control. При следующем запуске меню снова открывается по Ctrl + Alt + F9. Все настройки из этого INI будут сброшены. Если остался старый CargoControlETS2.ini, удалите его тоже, чтобы прежние сочетания действий не загрузились повторно."));
         ImGui::PopTextWrapPos();ImGui::EndTooltip();
     }
-    text(32,599,14,error.empty()?muted:white,error.empty()?Tr("Save to apply your shortcuts.","Изменения применяются после сохранения."):error.c_str());
-    text(32,632,13,muted,"v" CARGO_CONTROL_VERSION_TEXT);
-    if(button(Tr("Save","Сохранить"),576,588,142,44,true)) {
+    text(32,681,14,error.empty()?muted:white,error.empty()?Tr("Save to apply your shortcuts.","Сохраните изменения горячих клавиш."):error.c_str());
+    if(button(Tr("Save","Сохранить"),576,667,142,44,true)) {
         if(!hotkeys::PairAllowed(draft_cargo,draft_freight,draft_menu))error=Tr("Choose different shortcuts for the menu and actions.","Назначьте разные сочетания для меню и действий.");
         else { wchar_t values[160]{};swprintf_s(values,L"Menu=%u%cCargo=%u%cFreight=%u%c",unsigned(draft_menu),0,unsigned(draft_cargo),0,unsigned(draft_freight),0);
             if(!WritePrivateProfileSectionW(L"Bindings",values,ini.c_str()))error=Tr("Could not save settings.","Не удалось сохранить настройки.");
             else {menu_binding=draft_menu;cargo=draft_cargo;freight=draft_freight;error.clear();CloseMenu();menu_was_down=Held(menu_binding);}
         }
     }
-    if(button(Tr("Close","Закрыть"),734,588,138,44))CloseMenu();
+    if(button(Tr("Close","Закрыть"),734,667,138,44))CloseMenu();
     ImGui::End();ImGui::PopStyleVar();
 }
 void DrawBusy(){
@@ -585,7 +910,10 @@ void RenderFrame(IDXGISwapChain* chain,bool allow_hidden,bool preview_menu,int p
     if(!context && !StartRenderer(chain,desc))return;
     ContextScope scope;
     const bool focused=GetForegroundWindow()==game || allow_hidden;
-    if(reopen_catalog && focused){reopen_catalog=false;menu_page=reopen_page;OpenMenu();}
+    if(session_ready && reopen_catalog && focused){reopen_catalog=false;menu_page=reopen_page;OpenMenu();}
+#ifdef CARGO_CONTROL_CUSTOM_JOBS
+    if(libraryDialog)return;
+#endif
     if(!allow_hidden) Poll(focused);
     ApplyTheme();ImGui_ImplDX11_NewFrame();auto& io=ImGui::GetIO();
     if(menu&&focused) {
@@ -599,7 +927,22 @@ void RenderFrame(IDXGISwapChain* chain,bool allow_hidden,bool preview_menu,int p
     const bool visible_notice=focused&&!operation.Active()&&!menu&&!preview_menu&&!notice.empty();
     const bool alive=lifetime.Tick(GetTickCount64(),visible_notice);
     if(!operation.Active()&&(menu || preview_menu)&&focused)DrawMenu(allow_hidden&&preview_menu?preview_page:-1);else if(alive&&visible_notice)DrawNotice();
-    const bool loading=focused && operation.Active();
+#ifdef CARGO_CONTROL_CUSTOM_JOBS
+    if(!allow_hidden){
+        auto& picker=shared_jobs::ui::exchangeUI;
+        if(menu && picker.pick && !picker.posted){
+            picker.posted=LibraryMessage() && PostMessageW(game,LibraryMessage(),0,0);
+            if(!picker.posted){picker.pick=false;picker.failed=true;}
+        }
+#ifdef CARGO_CONTROL_DIRECT_PICKUP
+        if(auto r=std::exchange(direct_pickup::confirmed,std::nullopt);r && menu && focused && session_ready && !operation.Active()){
+            CloseMenu();
+            direct_pickup::Submit(*r);
+        }
+#endif
+    }
+#endif
+    const bool loading=focused && session_ready && operation.Active();
     if(loading)DrawBusy();
     ImGui::Render();
     if(ImGui::GetDrawData()->TotalVtxCount==0)return;
@@ -622,17 +965,38 @@ void RenderFrame(IDXGISwapChain* chain,bool allow_hidden,bool preview_menu,int p
 }
 bool Initialize(const std::filesystem::path& directory,Logger log,bool install_hook) {
     std::lock_guard<std::recursive_mutex> guard(mutex);logger=log;ini=directory/L"CargoControl.ini";
+#ifdef CARGO_CONTROL_CUSTOM_JOBS
+    shared_jobs::Initialize(directory);
+    shared_jobs_save_error=false;
+#endif
     const auto read_ini=SettingsReadPath(directory);
     wchar_t theme_value[16]{};
     GetPrivateProfileStringW(L"Interface",L"Theme",L"Dark",theme_value,16,ini.c_str());
     light_theme=_wcsicmp(theme_value,L"Light")==0;theme_save_error=false;
+    wchar_t generation_value[32]{};
+    GetPrivateProfileStringW(L"Generation",L"OwnedTrailerMode",L"optimized",generation_value,32,ini.c_str());
+    generation_mode=ParseOwnedGenerationMode(generation_value);generation_save_error=false;
     scale_percent=std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Interface",L"ScalePercent",130,ini.c_str())),75,300);scale_save_error=language_save_error=false;
     menu_binding=hotkeys::MenuBinding(GetPrivateProfileIntW(L"Bindings",L"Menu",hotkeys::Menu,ini.c_str()));
     cargo=hotkeys::Valid(GetPrivateProfileIntW(L"Bindings",L"Cargo",0,read_ini.c_str()));
     freight=hotkeys::Valid(GetPrivateProfileIntW(L"Bindings",L"Freight",0,read_ini.c_str()));
     if(cargo==menu_binding)cargo=0;if(!hotkeys::PairAllowed(cargo,freight,menu_binding))freight=0;
     draft_menu=menu_binding;draft_cargo=cargo;draft_freight=freight;
-    stopping=false;operation.Complete();busy_chain=nullptr;busy_drawn=reopen_catalog=false;menu_page=0;menu=false;capture=0;rendered=0;present_calls=0;input_calls=0;
+    stopping=false;session_ready=false;menu_press_pending=diagnostic_key_down=false;operation.Complete();busy_chain=nullptr;busy_drawn=reopen_catalog=false;menu_page=0;menu=false;capture=0;rendered=0;present_calls=0;input_calls=0;
+    startup=static_cast<StartPage>(GetPrivateProfileIntW(L"Interface",L"StartPage",0,ini.c_str()));
+    if(!AvailableStart(startup))startup=StartPage::Markets;
+    switch(startup){
+#ifdef CARGO_CONTROL_CUSTOM_JOBS
+    case StartPage::Manual: case StartPage::Code: case StartPage::Convoys: case StartPage::Logistic:
+        menu_page=1;
+        shared_jobs::ui::state.page=static_cast<shared_jobs::ui::State::Page>(static_cast<int>(startup)-1);
+        break;
+#endif
+    case StartPage::Settings:menu_page=4;break;
+    case StartPage::Buses:menu_page=3;break;
+    case StartPage::RoadTrip:menu_page=2;break;
+    default:break;
+    }
     if(!install_hook)return true;
     WNDCLASSW cls{};cls.lpfnWndProc=DefWindowProcW;cls.hInstance=GetModuleHandleW(nullptr);cls.lpszClassName=L"QSCargoDxProbe";
     RegisterClassW(&cls);HWND probe=CreateWindowExW(0,cls.lpszClassName,L"",WS_POPUP,0,0,8,8,nullptr,nullptr,cls.hInstance,nullptr);
@@ -660,8 +1024,28 @@ bool Initialize(const std::filesystem::path& directory,Logger log,bool install_h
     return ok;
 }
 void Notify(const std::wstring& text) { std::lock_guard<std::recursive_mutex> guard(mutex);notice=Utf8(text);lifetime.Start(); }
+void SetSessionReady(bool ready) {
+    std::lock_guard<std::recursive_mutex> guard(mutex);
+    const bool key_down=Down(menu_binding&255);
+    if(key_down && !diagnostic_key_down){
+        char status[220]{};
+        std::snprintf(status,sizeof(status),"Menu key: match=%d ready=%d focus=%d busy=%d frames=%llu presents=%llu",
+            int(Held(menu_binding)),int(ready),int(game && GetForegroundWindow()==game),int(operation.Active()),
+            static_cast<unsigned long long>(rendered),static_cast<unsigned long long>(present_calls.load()));
+        Log(status);
+    }
+    diagnostic_key_down=key_down;
+    if(!ready)menu_press_pending=false;
+    if(session_ready!=ready)Log(ready?"Menu session ready.":"Menu session suspended.");
+    session_ready=ready;
+    if(!ready){
+        if(menu)CloseMenu();
+        reopen_catalog=false;
+    }
+}
 void Request(int action) {
     std::lock_guard<std::recursive_mutex> guard(mutex);
+    if(!session_ready)return;
     bool allowed=action==1 || action==2;
 #ifdef CARGO_CONTROL_COACHES
     allowed=allowed || (coaches::Visible()&&action>=8&&action<=10);
@@ -679,10 +1063,18 @@ void Request(int action) {
     }
 }
 int Tick(bool ready) {std::lock_guard<std::recursive_mutex> guard(mutex);const auto action=operation.Take(!ready,GetTickCount64());if(action)Log(("Operation started after feedback: action="+std::to_string(action)+".").c_str());return action;}
-void FinishAction(bool show_catalog,int page){std::lock_guard<std::recursive_mutex> guard(mutex);if(operation.Active())Log("Operation feedback completed.");operation.Complete();busy_drawn=false;busy_chain=nullptr;progress_done=progress_total=0;reopen_catalog=show_catalog;reopen_page=page;}
+void FinishAction(bool show_catalog,int page){std::lock_guard<std::recursive_mutex> guard(mutex);if(operation.Active())Log("Operation feedback completed.");operation.Complete();busy_drawn=false;busy_chain=nullptr;progress_done=progress_total=0;reopen_catalog=show_catalog&&session_ready;reopen_page=page;}
 void SetProgress(std::uint64_t done,std::uint64_t total){std::lock_guard<std::recursive_mutex> guard(mutex);progress_total=total;progress_done=std::min(done,total);}
 void CancelPending(){FinishAction(false);}
 bool LightTheme(){std::lock_guard<std::recursive_mutex> guard(mutex);return light_theme;}
+OwnedGenerationMode GenerationMode(){return generation_mode.load();}
+bool SetGenerationMode(OwnedGenerationMode mode){
+    std::lock_guard<std::recursive_mutex> guard(mutex);
+    if(mode!=OwnedGenerationMode::Optimized&&mode!=OwnedGenerationMode::Disabled&&mode!=OwnedGenerationMode::Stock)return false;
+    generation_save_error=!WritePrivateProfileStringW(L"Generation",L"OwnedTrailerMode",OwnedGenerationModeValue(mode),ini.c_str());
+    if(generation_save_error)return false;
+    generation_mode=mode;return true;
+}
 bool SetLightTheme(bool light){
     std::lock_guard<std::recursive_mutex> guard(mutex);
     theme_save_error=!WritePrivateProfileStringW(L"Interface",L"Theme",light?L"Light":L"Dark",ini.c_str());
@@ -705,6 +1097,10 @@ void Shutdown() {
     // Disabling prevents new entries. Let already-running Present calls finish before freeing their trampoline.
     while(callbacks.load())Sleep(1);
     std::lock_guard<std::recursive_mutex> guard(mutex);ReleaseRenderer();
+#ifdef CARGO_CONTROL_CUSTOM_JOBS
+    shared_jobs::Shutdown();
+    shared_jobs::ui::state={};
+#endif
     RemoveMouseHooks();if(hook_owned)MH_RemoveHook(present_site);if(minhook_owned)MH_Uninitialize();hook_owned=minhook_owned=false;
     operation.Complete();busy_chain=nullptr;busy_drawn=reopen_catalog=false;notice.clear();keys.fill(false);menu_was_down=cargo_down=freight_down=false;
     previous_present=nullptr;present_site=nullptr;logger=nullptr;

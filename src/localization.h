@@ -12,6 +12,11 @@ inline const std::map<std::string,Translations>& Catalog(){
     static const std::map<std::string,Translations> catalog=[] {
         std::map<std::string,Translations> result{
 #include "translations.inc"
+#include "generation_translations.inc"
+#include "dispatcher_translations.inc"
+{"VTC convoys",{"Konwoje VTC","Konvoje VTC","VTC-Konvois","Convoyes VTC","Convogli VTC","VTC konvojai","VTC konvoid","Канвоі ВТК","Конвої ВТК","VTC konvoji","ВТК конвойлары","ВТК конвойлору","VTC karvonlari","VTC karvanları","Convoaie VTC","Comboios VTC"}},
+{"Start screen",{"Ekran startowy","Při spuštění","Startseite","Inicio","Avvio","Pradžia","Avakuva","Пры запуску","Під час запуску","Sākums","Іске қосу","Ишке киргенде","Boshlanish","Açılış","La pornire","Início"}},
+{"Departure (game time)",{"Odjazd (czas gry)","Odjezd (herní čas)","Abfahrt (Spielzeit)","Salida (hora del juego)","Partenza (ora di gioco)","Išvykimas (žaidimo laiku)","Väljumine (mänguaeg)","Адпраўленне (гульнявы час)","Відправлення (ігровий час)","Izbraukšana (spēles laiks)","Жөнелту (ойын уақыты)","Жөнөө (оюн убактысы)","Jo‘nash (o‘yin vaqti)","Yola düşmə (oyun vaxtı)","Plecare (ora jocului)","Partida (hora do jogo)"}},
         };
         const std::pair<const char*,const char*> aliases[]={
 #include "translation_aliases.inc"

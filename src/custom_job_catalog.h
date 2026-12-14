@@ -1,5 +1,7 @@
 #pragma once
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -10,12 +12,36 @@
 
 namespace custom_jobs {
 using Reader = std::function<bool(std::uintptr_t, void*, std::size_t)>;
-struct Cargo { std::string id, name; };
-struct Company { std::string id, city, name; std::vector<std::string> outgoing, incoming; std::string city_name, region, region_name; };
+struct CargoSkills {
+    bool known=false;
+    unsigned adr=0;
+    bool fragile=false, valuable=false;
+};
+struct Cargo { std::string id, name, bodies; CargoSkills requirements{}; };
+struct Company { std::string id, city, name; std::vector<std::string> outgoing, incoming; std::string city_name, region, region_name, country_code; std::size_t slot=0; };
+inline std::string CountryCodeFromRegion(const std::string& region) {
+    static const std::map<std::string, const char*> codes{
+        {"albania","ALB"},{"andorra","AND"},{"armenia","ARM"},{"austria","AUT"},{"azerbaijan","AZE"},
+        {"belarus","BLR"},{"belgium","BEL"},{"bosnia","BIH"},{"bulgaria","BGR"},{"croatia","HRV"},
+        {"cyprus","CYP"},{"czech","CZE"},{"czechia","CZE"},{"denmark","DNK"},{"estonia","EST"},
+        {"faroe","FRO"},{"finland","FIN"},{"france","FRA"},{"georgia","GEO"},{"germany","DEU"},
+        {"greece","GRC"},{"hungary","HUN"},{"iceland","ISL"},{"ireland","IRL"},{"italy","ITA"},
+        {"kazakhstan","KAZ"},{"kazahstan","KAZ"},{"kosovo","XKX"},{"latvia","LVA"},{"liechtenst","LIE"},
+        {"lithuania","LTU"},{"luxembourg","LUX"},{"macedonia","MKD"},{"moldova","MDA"},{"montenegro","MNE"},
+        {"netherlands","NLD"},{"norway","NOR"},{"poland","POL"},{"portugal","PRT"},{"romania","ROU"},
+        {"russia","RUS"},{"serbia","SRB"},{"slovakia","SVK"},{"slovenia","SVN"},{"spain","ESP"},
+        {"sweden","SWE"},{"switzerland","CHE"},{"turkey","TUR"},{"uk","GBR"},{"ukraine","UKR"},
+        {"unitedkingdom","GBR"},{"china","CHN"},{"japan","JPN"},{"mongolia","MNG"},
+        {"north_korea","PRK"},{"northkorea","PRK"},{"south_korea","KOR"},{"southkorea","KOR"},
+        {"kyrgyzstan","KGZ"},{"tajikistan","TJK"},{"turkmenistan","TKM"},{"uzbekistan","UZB"}
+    };
+    const auto code=codes.find(region);
+    return code==codes.end() ? std::string{} : code->second;
+}
 inline bool InRegion(const Company& company,const std::string& region){
     return region.empty() || region==(company.region.empty()?"#unknown":company.region);
 }
-enum class LabelKind { Cargo, Company, City, RegionId, Region };
+enum class LabelKind { Cargo, Company, City, RegionId, Region, CountryCode };
 using LabelReader = std::function<std::string(LabelKind, std::uintptr_t)>;
 struct Catalog {
     std::vector<Company> companies;
@@ -27,6 +53,64 @@ struct Catalog {
 template<class T> bool Read(const Reader& reader, std::uintptr_t address, T& value) {
     value = {};
     return address && address <= UINTPTR_MAX - sizeof(T) && reader(address, &value, sizeof(T));
+}
+// Read the active skill definition, including overrides from the loaded mod stack.
+// An absent rank in the game's table has no distance cap. Never infer stock limits.
+struct DistanceSkill {
+    unsigned rank=0, count=0;
+    std::array<float,7> km{};
+    bool Exceeded(unsigned distance) const {
+        return distance && rank<count && distance>km[rank];
+    }
+};
+inline DistanceSkill ReadDistanceSkill(const Reader& read,std::uintptr_t economy){
+    DistanceSkill value;
+    std::uintptr_t definitions=0, runtime=0, active=0, skill=0, extra=0, data=0;
+    std::uint64_t size=0;
+    auto pointer=[&](std::uintptr_t base,unsigned offset,std::uintptr_t& out){
+        return base && base<=UINTPTR_MAX-offset && Read(read,base+offset,out) && out && !(out%8);
+    };
+    if(!economy || economy>UINTPTR_MAX-1984 || !Read(read,economy+1924,value.rank) || value.rank>6 ||
+       !pointer(economy,0x7b0,definitions) || !pointer(economy,0x7b8,runtime) ||
+       !pointer(runtime,8,active) || active!=definitions || !pointer(definitions,16,skill) ||
+       !pointer(skill,296,extra) || extra>UINTPTR_MAX-40 || !pointer(extra,24,data) ||
+       !Read(read,extra+32,size) || !size || size>value.km.size() ||
+       data>UINTPTR_MAX-size*sizeof(float) || !read(data,value.km.data(),size*sizeof(float)))return {};
+    for(unsigned i=0;i<size;++i)
+        if(!std::isfinite(value.km[i]) || value.km[i]<0)return {};
+    value.count=static_cast<unsigned>(size);
+    return value;
+}
+inline unsigned AdrBit(unsigned category) {
+    switch(category){
+        case 1:return 1; case 2:return 2; case 3:return 4;
+        case 4:return 8; case 6:return 16; case 8:return 32;
+        default:return 0;
+    }
+}
+inline CargoSkills ReadRequirements(const Reader& reader,std::uintptr_t cargo){
+    float fragility;
+    unsigned adr;
+    std::uint8_t valuable;
+    if(!cargo || cargo>UINTPTR_MAX-93 || !Read(reader,cargo+84,fragility) ||
+       !(fragility>=0 && fragility<=1) || !Read(reader,cargo+88,adr) ||
+       (adr && !AdrBit(adr)) || !Read(reader,cargo+92,valuable) || valuable>1) return {};
+    return {true,adr,fragility>=0.7f,valuable!=0};
+}
+inline CargoSkills ReadDriverSkills(const Reader& reader,std::uintptr_t economy){
+    unsigned adr,heavy,fragile;
+    if(!economy || economy>UINTPTR_MAX-1936 || !Read(reader,economy+1920,adr) || adr>63 ||
+       !Read(reader,economy+1928,heavy) || heavy>6 ||
+       !Read(reader,economy+1932,fragile) || fragile>6) return {};
+    return {true,adr,fragile>0,heavy>0};
+}
+// Requirements use ADR class numbers, the profile uses a six-bit licence mask.
+inline CargoSkills MissingSkills(CargoSkills required,const CargoSkills& driver){
+    if(!driver.known || !required.known) return {};
+    if(driver.adr & AdrBit(required.adr)) required.adr=0;
+    required.fragile &= !driver.fragile;
+    required.valuable &= !driver.valuable;
+    return required;
 }
 // Verified Road Trip placeholder depots in the loaded mod map. Match internal
 // ids and empty freight definitions, never translated names such as "Roads".
@@ -97,8 +181,8 @@ inline bool PointerList(const Reader& reader, std::uintptr_t object, unsigned da
 // Definitions and cargo identities are shared by many city instances of a base.
 class CatalogScan {
 public:
-    bool Begin(Reader reader,std::uintptr_t economy,std::uintptr_t pools,LabelReader labels={}){
-        *this=CatalogScan{};reader_=std::move(reader);labels_=std::move(labels);pools_=pools;
+    bool Begin(Reader reader,std::uintptr_t economy,std::uintptr_t pools,LabelReader labels={},bool read_requirements=false){
+        *this=CatalogScan{};read_requirements_=read_requirements;reader_=std::move(reader);labels_=std::move(labels);pools_=pools;
         if(!pools||pools>UINTPTR_MAX-2048*8||!PointerList(reader_,economy,0x28,1000000,companies_)||companies_.empty()){
             Fail("Company list is unavailable.");return false;
         }
@@ -110,6 +194,7 @@ public:
     std::size_t CargoDefinitions() const{return cargo_cache_.size();}
     std::size_t CompanyDefinitions() const{return contexts_.size();}
     const std::string& Error() const{return error_;}
+    std::vector<std::uintptr_t> TakeAddresses(){return std::move(companies_);}
     Catalog Take(){return error_.empty()?std::move(result_):Catalog{};}
     void Advance(){
         if(!active_)return;
@@ -126,7 +211,7 @@ public:
                !UnitName(reader_,pools_,company,parts)||parts.size()!=4||parts[0]!="company"||parts[1]!="volatile"){
                 Skip();return;
             }
-            entry_.id=Join(parts);entry_.city=parts[3];entry_.name=parts[2];entry_.city_name=entry_.city;
+            entry_.slot=index_;entry_.id=Join(parts);entry_.city=parts[3];entry_.name=parts[2];entry_.city_name=entry_.city;
             if(unique_.count(entry_.id)){++index_;return;}
             if(RoadTripOnlyDepot(reader_,company,parts[2])){++result_.excluded_road_trip;++index_;return;}
             if(labels_){
@@ -135,6 +220,7 @@ public:
                 if(!city.empty())entry_.city_name=std::move(city);else ++result_.label_fallbacks;
                 entry_.region=labels_(LabelKind::RegionId,company);
                 entry_.region_name=labels_(LabelKind::Region,company);
+                entry_.country_code=labels_(LabelKind::CountryCode,company);
             }
             auto cached=contexts_.find(context_);
             if(cached!=contexts_.end()){if(cached->second.valid)phase_=5;else Skip();return;}
@@ -158,7 +244,21 @@ public:
                 if(cargo_cache_.size()>=100000){Fail("Unique cargo definitions exceed the scan safety limit.");return;}
                 Cargo cargo;std::vector<std::string> parts;
                 if(UnitName(reader_,pools_,pointer,parts)&&parts.size()==2&&parts[0]=="cargo"){
+                    if(read_requirements_) cargo.requirements=ReadRequirements(reader_,pointer);
                     cargo.id=Join(parts);cargo.name=labels_?labels_(LabelKind::Cargo,pointer):std::string{};
+                    if(pointer<=UINTPTR_MAX-0xb8){
+                        std::uintptr_t types=0;std::uint64_t count=0;
+                        if(Read(reader_,pointer+0xa8,types)&&Read(reader_,pointer+0xb0,count)&&types&&count<=64&&types<=UINTPTR_MAX-count*8){
+                            for(std::uint64_t n=0;n<count;++n){
+                                std::uint64_t raw=0;
+                                if(!Read(reader_,types+n*8,raw))break;
+                                auto body=DecodeToken(raw);
+                                if(body.empty())continue;
+                                if(!cargo.bodies.empty())cargo.bodies+=", ";
+                                cargo.bodies+=body;
+                            }
+                        }
+                    }
                     if(cargo.name.empty()){cargo.name=parts.back();if(labels_)++result_.label_fallbacks;}
                 }
                 found=cargo_cache_.emplace(pointer,std::move(cargo)).first;
@@ -186,6 +286,7 @@ public:
     }
 private:
     struct Context {bool valid=true;std::vector<std::string> outgoing,incoming;};
+    bool read_requirements_=false;
     Reader reader_;LabelReader labels_;std::uintptr_t pools_=0,context_=0;
     std::vector<std::uintptr_t> companies_,pointers_;
     std::set<std::uintptr_t> seen_;std::set<std::string> list_ids_;

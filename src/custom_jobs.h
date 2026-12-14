@@ -9,6 +9,8 @@
 namespace custom_jobs {
 enum class Availability { UnsupportedCode, Ready };
 struct View {
+    CargoSkills driver_skills{};
+    DistanceSkill distance_skill{};
     std::uint64_t session = 0;
     bool supported = false;
     bool american = false;
@@ -19,6 +21,7 @@ struct View {
     bool delivery_time_supported = false;
     bool has_creation_result = false;
     CreateResult creation_result;
+    std::uint64_t creation_receipt = 0;
     Availability availability = Availability::UnsupportedCode;
     Catalog catalog;
     TrailerCargos trailer_cargos;
@@ -34,12 +37,15 @@ std::uint64_t ScanDone();
 std::uint64_t ScanTotal();
 void TickScan(std::uintptr_t economy);
 void RefreshTrailerCargos();
-void SetTrailerConnected(bool connected);
+bool SetTrailerConnected(bool connected);
+bool OwnedTrailerAttached(std::uintptr_t economy);
 bool RoadTripOnly(std::uintptr_t company);
 void EnableCreation(const GameProfile& core,const CreationCode& code,creation::Backend backend);
+std::shared_ptr<const DepotDistances> DistancesFrom(std::uint64_t session,const Company& origin);
 bool QueueCreation(const JobRequest& request);
+std::optional<creation::RouteDistance> PreviewDistance(std::uint64_t session,const std::string& origin,const std::string& destination);
 void CancelCreation();
-CreateResult ExecuteCreation(std::uintptr_t economy);
+CreateResult ExecuteCreation(std::uintptr_t economy,std::uint64_t* receipt=nullptr);
 std::string CreationMessage(CreateResult result,bool russian);
 std::shared_ptr<const View> Snapshot();
 void Shutdown();

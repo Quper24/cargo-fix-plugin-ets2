@@ -14,12 +14,19 @@ int wmain(int argc,wchar_t** argv){
     const char* required[]={
 #include "translation_keys.inc"
     };
-    const std::regex format(R"(%(?:0?\d+)?(?:ll|z)?[udi])");
+    const std::regex format(R"(%(?:0?\d+)?(?:ll|z)?[udi]|%\.0f|%s)");
     auto formats=[&](const std::string& value){
         std::vector<std::string> result;
         for(auto it=std::sregex_iterator(value.begin(),value.end(),format);it!=std::sregex_iterator();++it)result.push_back(it->str());
         return result;
     };
+    for(const auto& [key,translations]:localization::Catalog()){
+        const auto expected=formats(key.front()=='@'?translations.front():key);
+        for(const auto& value:translations){
+            if(value.empty()||formats(value)!=expected)std::fprintf(stderr,"Translation mismatch: %s -> %s\n",key.c_str(),value.c_str());
+            Check(!value.empty() && formats(value)==expected);
+        }
+    }
     for(const auto* key:required){
         const auto found=localization::Catalog().find(key);
         if(found==localization::Catalog().end())std::fprintf(stderr,"Missing translation key: %s\n",key);

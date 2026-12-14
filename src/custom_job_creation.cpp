@@ -189,21 +189,27 @@ bool LoadedCargos(std::uintptr_t economy,std::uintptr_t pools,std::map<std::stri
     for(const auto cargo:cargos)if(UnitName(Memory,pools,cargo,parts)&&parts.size()==2&&parts[0]=="cargo")result.emplace(Join(parts),cargo);
     return !result.empty();
 }
-bool LiveSelection(std::uintptr_t economy,std::uintptr_t pools,const JobRequest& request,Selection& result,std::string& target){
-    std::vector<std::uintptr_t> companies,cargos,accepts;
+bool FindRouteDepots(std::uintptr_t economy,std::uintptr_t pools,const std::string& origin,const std::string& destination,
+                     std::uintptr_t& from,std::uintptr_t& to){
+    std::vector<std::uintptr_t> companies;
     std::vector<std::string> parts;
     if(!PointerList(Memory,economy,0x28,1000000,companies))return false;
     for(const auto company:companies){
         if(!UnitName(Memory,pools,company,parts))continue;
         const auto id=Join(parts);
         if(parts.size()==4 && RoadTripOnlyDepot(Memory,company,parts[2]))continue;
-        if(id==request.origin)result.origin=company;
-        if(id==request.destination)result.destination=company;
-        if(result.origin && (request.destination.empty() || result.destination))break;
+        if(id==origin)from=company;
+        if(id==destination)to=company;
+        if(from && (destination.empty() || to))break;
     }
+    return from && (destination.empty() || (to && from!=to));
+}
+bool LiveSelection(std::uintptr_t economy,std::uintptr_t pools,const JobRequest& request,Selection& result,std::string& target){
+    std::vector<std::uintptr_t> cargos,accepts;
+    std::vector<std::string> parts;
+    if(!FindRouteDepots(economy,pools,request.origin,request.destination,result.origin,result.destination))return false;
     std::uintptr_t context=0,destination_context=0;
-    if(!result.origin || (!request.destination.empty() && (!result.destination || result.origin==result.destination)) ||
-       !Get(result.origin+0x68,context)||!LiveUnit(Memory,context)||
+    if(!Get(result.origin+0x68,context)||!LiveUnit(Memory,context)||
        !Get(result.origin+0x10,result.definition)||!result.definition || !PointerList(Memory,context,0xa0,100000,cargos))return false;
     if(!request.destination.empty() && request.market==Market::Freight && !request.all_cargos && (!Get(result.destination+0x68,destination_context)||!LiveUnit(Memory,destination_context)||
        !PointerList(Memory,destination_context,0xc8,100000,accepts)))return false;
@@ -344,6 +350,14 @@ void Shutdown(){
     module=0;core={};code={};backend={};logger=nullptr;
 }
 std::uintptr_t TrailerIdentity(std::uintptr_t economy){return initialized?TrailerData(economy):0;}
+RouteDistance ReadDistance(std::uintptr_t economy,std::uintptr_t pools,const std::string& origin,const std::string& destination){
+    std::uintptr_t from=0,to=0;
+    if(!initialized || !FindRouteDepots(economy,pools,origin,destination,from,to))return {};
+    DirectRouteRow row;
+    if(ReadDirectRoute(Memory,from,to,row) && row.distance)return {row.distance,false};
+    if(ReadDirectRoute(Memory,to,from,row) && row.distance)return {row.distance,true};
+    return {};
+}
 ManualMarketScope::ManualMarketScope():previous(manual_market){manual_market=true;}
 ManualMarketScope::~ManualMarketScope(){manual_market=previous;}
 TrailerCargos ReadTrailerCargos(std::uintptr_t economy,std::uintptr_t pools,const Catalog& catalog){

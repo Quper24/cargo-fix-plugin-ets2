@@ -21,10 +21,26 @@ inline bool ReadEconomySnapshot(std::uintptr_t economy, EconomySnapshot& out) {
 }
 class ProfileReadiness {
 public:
-    bool Observe(const EconomySnapshot& snapshot,bool valid,bool restart) {
-        if(!valid || restart) { previous_={};stable_=0;return false; }
+    bool Observe(std::uintptr_t economy,const EconomySnapshot& snapshot,bool valid,bool session_changed,bool physics_advanced=false) {
+        // Reload can reset the clock while the economy pointer is null. A later
+        // frame with advancing physics confirms gameplay, unlike the startup UI.
+        if (session_changed) {
+            loaded_economy_ = economy;
+            awaiting_resume_ = !economy;
+        } else if (awaiting_resume_ && physics_advanced && valid && economy && snapshot.economy==economy) {
+            loaded_economy_ = economy;
+            awaiting_resume_ = false;
+        }
+        if (economy != loaded_economy_) loaded_economy_ = 0;
+        if (!economy || !loaded_economy_ || !valid || session_changed) {
+            previous_ = {};
+            stable_ = 0;
+            return false;
+        }
         stable_=(stable_ && snapshot==previous_)?2:1;previous_=snapshot;return stable_>=2;
     }
 private:
+    bool awaiting_resume_=false;
     EconomySnapshot previous_{};unsigned stable_=0;
+    std::uintptr_t loaded_economy_ = 0;
 };

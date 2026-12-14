@@ -95,6 +95,10 @@ int wmain(int argc, wchar_t** argv) {
     CreationCode rejected;
     Check(!ResolveCreationCode(image.data(),image.size(),core,rejected,error) && !rejected.base_slot);
     image[creation.destinations]^=1;
+    const auto layout=ResolveSkillLayout(image.data(),image.size());
+    Check(layout.cargo);
+    Check(layout.driver);
+    Check(layout.distance);
     CatalogNameCode names;
     if (!ResolveCatalogNames(image.data(),image.size(),names,error)) std::fprintf(stderr,"Name resolver: %s\n",error.c_str());
     Check(names.localize && names.buffer_vtable && names.city_location && names.city_localized_flag);

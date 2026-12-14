@@ -1,4 +1,6 @@
 #include "owned_offers.h"
+#include "owned_generation_mode.h"
+#include "generator_code_patch.h"
 #include <cstdlib>
 #include <cstdio>
 
@@ -19,6 +21,49 @@ struct alignas(8) Offer {
 };
 
 int main() {
+    Check(ParseOwnedGenerationMode(L"")==OwnedGenerationMode::Optimized);
+    Check(ParseOwnedGenerationMode(L"invalid")==OwnedGenerationMode::Optimized);
+    for(auto mode:{OwnedGenerationMode::Optimized,OwnedGenerationMode::Disabled,OwnedGenerationMode::Stock})
+        Check(ParseOwnedGenerationMode(OwnedGenerationModeValue(mode))==mode);
+    unsigned native_calls=0,optimized_calls=0,patch_calls=0,expiry_calls=0;
+    bool patched=true,can_patch=true;
+    auto dispatch=[&](OwnedGenerationMode mode){return DispatchOwnedGeneration(mode,[&](bool enabled){
+        ++patch_calls;if(!can_patch)return false;patched=enabled;return true;
+    },[&]{Check(!patched);++native_calls;},[&]{Check(patched);++optimized_calls;},[&]{++expiry_calls;});};
+    Check(dispatch(OwnedGenerationMode::Disabled));
+    Check(native_calls==0&&optimized_calls==0&&patch_calls==0&&expiry_calls==1);
+    Check(dispatch(OwnedGenerationMode::Stock));Check(native_calls==1&&!patched);
+    Check(dispatch(OwnedGenerationMode::Optimized));Check(optimized_calls==1&&patched);
+    can_patch=false;Check(!dispatch(OwnedGenerationMode::Stock));Check(native_calls==1&&optimized_calls==1);
+
+    // Both native code sites must switch together and return to their exact
+    // original bytes, including rollback when either write fails.
+    std::array<unsigned char,5> clear_bytes{1,2,3,4,5};
+    std::array<unsigned char,11> budget_bytes{6,7,8,9,10,11,12,13,14,15,16};
+    GeneratorCodePatch policy;
+    policy.clear=clear_bytes.data();policy.budget=budget_bytes.data();
+    policy.original_clear=clear_bytes;policy.original_budget=budget_bytes;
+    policy.modified_clear.fill(0xe8);policy.modified_budget.fill(0x90);
+    unsigned writes=0,fail_write=0;
+    auto write=[&](void* target,const void* bytes,std::size_t count){
+        if(++writes==fail_write)return false;std::memcpy(target,bytes,count);return true;
+    };
+    Check(policy.Apply(true,write));Check(policy.active&&clear_bytes==policy.modified_clear&&budget_bytes==policy.modified_budget);
+    Check(policy.Apply(true,write)&&writes==2); // No per-company code writes.
+    Check(policy.Apply(false,write));Check(!policy.active&&clear_bytes==policy.original_clear&&budget_bytes==policy.original_budget);
+    for(unsigned failure:{1u,2u}){
+        writes=0;fail_write=failure;Check(!policy.Apply(true,write));
+        Check(policy.healthy&&!policy.active&&clear_bytes==policy.original_clear&&budget_bytes==policy.original_budget);
+    }
+    fail_write=0;Check(policy.Apply(true,write));
+    for(unsigned failure:{1u,2u}){
+        writes=0;fail_write=failure;Check(!policy.Apply(false,write));
+        Check(policy.healthy&&policy.active&&clear_bytes==policy.modified_clear&&budget_bytes==policy.modified_budget);
+    }
+    fail_write=0;Check(policy.Apply(false,write));
+    unsigned failures=0;
+    Check(!policy.Apply(true,[&](void*,const void*,std::size_t){++failures;return false;}));
+    Check(!policy.healthy&&!policy.Apply(false,write)); // Failed rollback disables further dispatch.
     Check(ManualAttemptBudget(0,10)==5 && ManualAttemptBudget(1,10)==4 && ManualAttemptBudget(4,10)==1);
     Check(ManualAttemptBudget(5,10)==0 && ManualAttemptBudget(0,2)==2 && ManualAttemptBudget(0,0)==0);
     Check(ManualAttemptBudget(0,10,true)==6 && ManualAttemptBudget(4,10,true)==2);

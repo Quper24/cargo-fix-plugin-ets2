@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 #include <cstdio>
+#include <cstring>
 #include <functional>
 #include <random>
 
@@ -27,10 +28,20 @@ inline int SearchHistory(ImGuiInputTextCallbackData* data){
     auto& state=*static_cast<SearchState*>(data->UserData);
     state.move=data->EventKey==ImGuiKey_UpArrow?-1:1;return 0;
 }
+inline void DrawCargoLabel(const char* label,const char* split,ImVec2 pos,ImVec2 end){
+    auto* draw=ImGui::GetWindowDrawList();
+    draw->PushClipRect(pos,end,true);
+    draw->AddText(pos,ImGui::GetColorU32(ImGuiCol_Text),label,split);
+    pos.x+=ImGui::CalcTextSize(label,split).x;
+    const auto trailer=ImGui::GetStyleColorVec4(ImGuiCol_Text).x<.5f
+        ? IM_COL32(23,92,114,255) : IM_COL32(98,174,201,255);
+    draw->AddText(pos,ImGui::GetColorU32(trailer),split);
+    draw->PopClipRect();
+}
 // Editable field + a list anchored below it. Only selected IDs leave this UI;
 // typing an arbitrary name never turns it into a valid game object.
 inline bool SearchCombo(const char* id,std::string& selected,const std::vector<Choice>& choices,bool russian,
-                        const std::function<bool(const std::string&,const char*)>& matches){
+                        const std::function<bool(const std::string&,const char*)>& matches,bool cargo=false){
     static std::map<ImGuiID,SearchState> states;
     ImGui::PushID(id);auto& state=states[ImGui::GetID("field")];
     const auto popup_id="##options";
@@ -46,8 +57,20 @@ inline bool SearchCombo(const char* id,std::string& selected,const std::vector<C
     const auto origin=ImGui::GetCursorScreenPos();
     ImGui::BeginGroup();ImGui::SetNextItemWidth(std::max(1.f,width-arrow));
     if(state.focus){ImGui::SetKeyboardFocusHere();state.focus=false;}
+    // While typing, let ImGui handle caret, selection and horizontal scrolling.
+    const bool styled=cargo && !state.edited && ImGui::GetActiveID()!=ImGui::GetID("##text")
+        && std::strstr(state.text.data()," — ");
+    if(styled)ImGui::PushStyleColor(ImGuiCol_Text,ImVec4(0,0,0,0));
     const bool enter=ImGui::InputTextWithHint("##text",localization::Text("Choose or type a name...","Выберите или введите название...",russian),
         state.text.data(),state.text.size(),ImGuiInputTextFlags_AutoSelectAll|ImGuiInputTextFlags_EnterReturnsTrue|ImGuiInputTextFlags_CallbackHistory,SearchHistory,&state);
+    if(styled){
+        ImGui::PopStyleColor();
+        auto pad=ImGui::GetStyle().FramePadding;
+        auto end=ImGui::GetItemRectMax();
+        const auto* label=state.text.data();
+        if(auto split=std::strstr(label," — "))
+            DrawCargoLabel(label,split,{origin.x+pad.x,origin.y+pad.y},{end.x-pad.x,end.y});
+    }
     if(ImGui::IsItemEdited()){state.edited=true;state.cursor=0;}
     if(ImGui::IsItemActivated()){
         ImGui::OpenPopup(popup_id);open=true;
@@ -81,7 +104,13 @@ inline bool SearchCombo(const char* id,std::string& selected,const std::vector<C
             controls::NoMatches(!filtered.empty(),russian);
             for(std::size_t row=0;row<filtered.size();++row){
                 const auto& item=choices[filtered[row]];ImGui::PushID(item.id.c_str());
-                if(ImGui::Selectable(item.name.c_str(),state.cursor==static_cast<int>(row))||(enter&&state.cursor==static_cast<int>(row))){
+                const auto* label=item.name.c_str();
+                const auto* split=cargo?std::strstr(label," — "):nullptr;
+                const auto pos=ImGui::GetCursorScreenPos();
+                const bool current=state.cursor==static_cast<int>(row);
+                const bool clicked=ImGui::Selectable(split?"##cargo":label,current);
+                if(split)DrawCargoLabel(label,split,pos,ImGui::GetItemRectMax());
+                if(clicked||(enter&&current)){
                     selected=item.id;state.selected=selected;state.edited=false;changed=true;ImGui::CloseCurrentPopup();
                 }
                 if(ImGui::IsItemHovered())ImGui::SetTooltip("%s",item.name.c_str());

@@ -252,6 +252,21 @@ GameKind IdentifyGame(std::string_view id) {
     return id == "eut2" ? GameKind::ETS2 : id == "ats" ? GameKind::ATS : GameKind::Unknown;
 }
 
+SkillLayout ResolveSkillLayout(const unsigned char* bytes, std::size_t size) {
+    Image image{bytes,size};
+    if(!image.Parse()) return {};
+    const PropertyCheck cargo[]={{"fragility",84,5},{"valuable",92,57},{"adr_class",88,39}};
+    const PropertyCheck driver[]={{"experience_points",1916,39},{"adr",1920,39},
+        {"long_dist",1924,39},{"heavy",1928,39},{"fragile",1932,39}};
+    const PropertyCheck skills[]={{"long_distance_skill_data",16,61},{"valuable_cargo_skill_data",24,61},{"fragile_cargo_skill_data",32,61}};
+    const PropertyCheck extra[]={{"revenue_reward_bonus",248,61},{"additional_data",296,61},{"rank_weights",256,40}};
+    const PropertyCheck ranges[]={{"max_distance_per_rank",16,6}};
+    const bool driver_ok=PropertyGroup(image,driver,std::size(driver));
+    return {PropertyGroup(image,cargo,std::size(cargo)),driver_ok,
+            driver_ok && PropertyGroup(image,skills,std::size(skills)) &&
+            PropertyGroup(image,extra,std::size(extra)) && PropertyGroup(image,ranges,std::size(ranges))};
+}
+
 bool ResolveCatalogPools(const unsigned char* bytes, std::size_t size,
                          std::uint32_t& pools_rva, std::string& reason) {
     pools_rva = 0; reason.clear();

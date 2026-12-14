@@ -1,5 +1,7 @@
 #include "custom_job_catalog.h"
 #include "custom_job_names.h"
+#include "cargo_info.h"
+#include "convoy_point.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -59,6 +61,112 @@ struct World {
     }
 };
 int main() {
+    {
+        Check(cargo_info::Bodies("reefer, dryvan, mod_xyz",true)=="Рефрижератор, Фургон, Тип mod_xyz");
+        Check(cargo_info::Bodies("broshcp2ax",true)=="Контейнеровоз BROSHUIS (2 оси, 20')");
+        Check(cargo_info::Bodies("reefer, dryvan",false)=="Refrigerated, Dry van");
+        Check(cargo_info::Skills({true,8,true,false},true,false)=="ADR 8 (Едкие вещества), Хрупкие грузы");
+        Check(cargo_info::Skills({true,2,false,false},false,true)=="HAZMAT 2 (Gases)");
+        for(unsigned lang=1;lang<unsigned(interface_language::Choice::Count);++lang){
+            localization::active=interface_language::Choice(lang);
+            for(unsigned k=0;k<=unsigned(cargo_info::Key::Type);++k){
+                const auto* label=cargo_info::Label(cargo_info::Key(k),false);
+                Check(label && label[0]);
+            }
+        }
+        localization::active=interface_language::Choice::English;
+        // Active trailer body tokens in the installed ETS2 and ATS definitions and DLC.
+        for(const auto* id : {
+            "_boxlboxkrox", "_car_ansca_d", "_car_ansca_f", "_car_anscabe", "_car_anscafr",
+            "_car_anscagr", "_car_anscait", "_car_anscaix", "_car_anscall", "_car_anscat1",
+            "_car_anscatv", "_car_ansmoos", "_car_ansvors", "_coolr17krol", "_ffb_m32ff32",
+            "_ffb_p60ff60", "_ffb_r22ff22", "_ffb_t35ff35", "_frack_bfrnk", "_frack_gfrnk",
+            "_frack_rfrnk", "_frack_yfrnk", "_gls_lergled", "_kb_lderkber", "_lowboatboat",
+            "_mbtmbbt", "_oversize", "_paneallwals", "_paneassglss", "_paneoorflls",
+            "_profebmkrib", "_profr17krfi", "_scs_45rdran", "_scs_45rreed", "_scs_53fdran",
+            "_scs_53freed", "_scs_l43funk", "_scs_l53funk", "_tranackkw80", "_tranackpt79",
+            "_tranitekw80", "_tranitept79", "_tranlowkw80", "_tranlowpt79", "_tranluekw80",
+            "_tranluept79", "_tranredkw80", "_tranredpt79", "_tranredws9x", "_trucanscans",
+            "_trucansdatr", "_trucanshotr", "_trucanspigr", "_trucanssctr", "_trucansvavt",
+            "_trucansvotr", "_tub_dertuer", "_van__focav2", "_van_anscag2", "_van_anscat2",
+            "_van_anscatt", "_van_anscaup", "_van_anscauv", "_van_ansvafd", "_van_ansvaid",
+            "bulkfeed", "chemtank", "chipvan", "container", "curtainside",
+            "dropdeck", "dryvan", "dumper", "flatbed", "flatbed_brck",
+            "flatbed_cont", "foodtank", "fueltank", "gastank", "hopper",
+            "insulated", "livestock", "log", "lowbed", "lowboy",
+            "refrigerated", "silo", 
+        }) {
+            auto label=cargo_info::Bodies(id,true);
+            Check(!label.empty() && label.find("Тип ")==std::string::npos);
+        }
+        Check(cargo_info::Bodies("flatbed, flatbed_cont",true)=="Платформа, Контейнерная платформа");
+        Check(cargo_info::Bodies("dumper, silo",true)=="Самосвал, Цистерна для сыпучих грузов");
+        Check(cargo_info::Bodies("_trucanscans",true)=="Грузовой автовоз");
+        Check(cargo_info::Bodies("_car_anscat1, _car_ansca_d",true)=="Автовоз");
+        Check(cargo_info::Bodies("gastank",true)=="Газовая цистерна");
+        const auto labels=cargo_info::CargoLabels({
+            {"cargo.car_d","Автомобили","_car_ansca_d"},
+            {"cargo.car_f","Автомобили","_car_ansca_f"},
+            {"cargo.car_balt2","Автомобили","_van_anscat2"},
+            {"cargo.test","Без кузова",""}},true);
+        Check(labels.at("cargo.car_d")=="Автомобили — Автовоз [car_d]");
+        Check(labels.at("cargo.car_f")=="Автомобили — Автовоз [car_f]");
+        Check(labels.at("cargo.car_balt2")=="Автомобили — Автовоз для лёгких грузовиков");
+        Check(labels.at("cargo.test")=="Без кузова");
+        convoy_point::Tracker tracker;
+        convoy_point::Point location{-100.25,4,38.125,0.25};
+        Check(location.Valid());
+        tracker.Position(location);tracker.Speed(1);tracker.Frame(false);
+        Check(!tracker.Snapshot());
+        tracker.Position(location);tracker.Speed(0);tracker.Frame(false);
+        Check(tracker.Snapshot() && *tracker.Snapshot()==location);
+        tracker.Frame(true);
+        Check(!tracker.Snapshot());
+        World data;
+        {
+            const auto economy=data.Alloc(2000),definitions=data.Alloc(32),runtime=data.Alloc(24);
+            const auto skill=data.Alloc(304),extra=data.Alloc(48),limits=data.Alloc(32);
+            data.Put(economy+1924,1u);data.Put(economy+1968,definitions);data.Put(economy+1976,runtime);
+            data.Put(runtime+8,definitions);data.Put(definitions+16,skill);data.Put(skill+296,extra);
+            data.Put(extra+24,limits);data.Put(extra+32,std::uint64_t(2));
+            data.Put(limits,80.f);data.Put(limits+4,425.f);
+            auto range=[&]{return ReadDistanceSkill(data.reader,economy);};
+            Check(!range().Exceeded(425) && range().Exceeded(426));
+            data.Put(limits+4,912.f);
+            Check(!range().Exceeded(426) && range().Exceeded(913));
+            data.Put(economy+1924,2u);
+            Check(!range().Exceeded(3000));
+            data.Put(economy+1924,0u);
+            Check(range().Exceeded(81) && !range().Exceeded(0));
+            data.Put(extra+32,std::uint64_t(88));
+            Check(!range().count);
+            data.Put(extra+32,std::uint64_t(2));
+            data.Put(limits,std::numeric_limits<float>::quiet_NaN());
+            Check(!range().count);
+            data.Put(limits,80.f);data.Put(runtime+8,skill);
+            Check(!range().count);
+        }
+        auto obj=data.Alloc(2000);
+        data.Put(obj+84,0.7f);
+        data.Put(obj+88,8u);
+        data.Put(obj+92,std::uint8_t(1));
+        auto req=ReadRequirements(data.reader,obj);
+        Check(req.known && req.fragile && req.valuable && req.adr==8);
+        data.Put(obj+1920,31u);
+        data.Put(obj+1928,1u);
+        auto missing=MissingSkills(req,ReadDriverSkills(data.reader,obj));
+        Check(missing.known && missing.adr==8 && missing.fragile && !missing.valuable);
+        data.Put(obj+1920,63u);
+        data.Put(obj+1932,6u);
+        missing=MissingSkills(req,ReadDriverSkills(data.reader,obj));
+        Check(missing.known && !missing.adr && !missing.fragile && !missing.valuable);
+        data.Put(obj+1932,7u);
+        Check(!MissingSkills(req,ReadDriverSkills(data.reader,obj)).known);
+        data.Put(obj+84,0.69f);
+        Check(!ReadRequirements(data.reader,obj).fragile);
+        data.Put(obj+88,9u);
+        Check(!ReadRequirements(data.reader,obj).known);
+    }
     Check(DecodeToken(World::Encode("mod_cargo9"))=="mod_cargo9");
     Check(DecodeToken(0).empty()); Check(DecodeToken(38).empty());
     World first;
@@ -91,11 +199,13 @@ int main() {
         if(kind==LabelKind::City)return object==source?"Анн-Арбор":"Кенора";
         if(kind==LabelKind::RegionId)return object==source?"michigan":"ontario";
         if(kind==LabelKind::Region)return object==source?"Мичиган":"Онтарио";
+        if(kind==LabelKind::CountryCode)return object==source?"USA":"CAN";
         return object==custom?"Соль":std::string{};
     };
     Check(BuildCatalog(first.reader,first.economy,first.pools,catalog,error,labels));
     Check(catalog.companies[0].id==source_id && catalog.companies[0].name=="FedEx" && catalog.companies[0].city_name=="Анн-Арбор");
     Check(catalog.companies[0].region=="michigan" && catalog.companies[0].region_name=="Мичиган");
+    Check(catalog.companies[0].country_code=="USA" && catalog.companies[1].country_code=="CAN");
     Check(InRegion(catalog.companies[0],"michigan") && !InRegion(catalog.companies[0],"ontario"));
     Check(InRegion(catalog.companies[0],""));
     Company unknown;Check(InRegion(unknown,"#unknown") && !InRegion(unknown,"michigan"));
@@ -181,6 +291,14 @@ int main() {
     regions.Put(city+0x158,World::Encode("california"));regions.Put(city+0x160,country);
     std::string region_id;
     Check(CityRegion(regions.reader,regions.pools,city,region_id)==country && region_id=="california");
+    regions.Put(country+0x80,World::Encode("pol"));
+    Check(IsoCountryCode(regions.reader,country)=="POL");
+    Check(DisplayCountryCode(regions.reader,country,"poland")=="POL");
+    regions.Put(country+0x80,World::Encode("u1a"));
+    Check(IsoCountryCode(regions.reader,country).empty() && IsoCountryCode(regions.reader,0).empty());
+    Check(DisplayCountryCode(regions.reader,country,"russia")=="RUS");
+    Check(DisplayCountryCode(regions.reader,0,"kazakhstan")=="KAZ");
+    Check(DisplayCountryCode(regions.reader,0,"unknown_mod_region").empty());
     const auto other=regions.Unit({"country","data","nevada"});regions.Put(city+0x160,other);
     Check(!CityRegion(regions.reader,regions.pools,city,region_id) && region_id=="california");
     regions.Put<std::uint64_t>(city+0x158,0);

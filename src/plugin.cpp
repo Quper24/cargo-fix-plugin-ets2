@@ -11,6 +11,7 @@
 #include <vector>
 #include <cstring>
 #include <unordered_map>
+#include <mutex>
 #include "notifications.h"
 #include "generation_limit.h"
 #include "freight.h"
@@ -20,6 +21,7 @@
 #include "game_profile.h"
 #include "game_resolver.h"
 #include "owned_offers.h"
+#include "generator_code_patch.h"
 #include "frame_batch.h"
 #include "plugin_version.h"
 #ifdef CARGO_CONTROL_ROAD_TRIP
@@ -28,6 +30,12 @@
 #endif
 #ifdef CARGO_CONTROL_CUSTOM_JOBS
 #include "custom_jobs.h"
+#include "current_freight.h"
+#include "convoy_point.h"
+#ifdef CARGO_CONTROL_DIRECT_PICKUP
+#include "direct_pickup_engine.h"
+#include <ctime>
+#endif
 #include "delivery_time.h"
 #endif
 
@@ -44,6 +52,7 @@ GameProfile g_resolved_profile{};
 GameKind g_game = GameKind::Unknown;
 #ifdef CARGO_CONTROL_CUSTOM_JOBS
 CreationCode g_creation_code{};
+bool g_job_configuration_this_frame=false;
 #endif
 
 
@@ -55,12 +64,12 @@ scs_log_t g_log = nullptr;
 HMODULE g_plugin_module = nullptr;
 std::filesystem::path g_plugin_dir;
 std::uintptr_t g_module_base = 0;
-bool g_driving = false;
 bool g_enabled = false;
 bool g_hotkey_was_down = false;
 
 GenerationLimit g_limit;
 ProfileReadiness g_readiness;
+scs_timestamp_t g_last_physics=0;
 std::uint32_t g_auto_expiry = 0;
 bool g_manual_call = false;
 std::uint32_t g_manual_seed = 0;
@@ -70,11 +79,14 @@ void* g_clear_stub = nullptr;
 RUNTIME_FUNCTION g_budget_function{};
 bool g_budget_unwind_registered = false;
 bool g_patched = false;
-std::array<unsigned char, 5> g_original_call{};
-std::array<unsigned char, 9> g_original_budget{};
+GeneratorCodePatch g_generator_patch;
+// Every entry into the native generator uses this lock, including manual calls.
+// Never switch its instructions while another call is executing them.
+std::recursive_mutex g_generator_mutex;
 using GameVector = GameOfferVector;
 using ClearFn = void(__fastcall*)(GameVector*);
 std::unordered_map<std::uintptr_t, std::uintptr_t> g_offer_trailers;
+bool g_seed_offer_trailers = true;
 
 
 void Log(const char* text)
@@ -129,6 +141,21 @@ void MatchTrailer(GameVector& offers, std::uintptr_t economy)
     }
     g_offer_trailers[vector_key] = key;
 }
+
+bool GenerateManualCargo(std::uintptr_t company,std::uintptr_t economy,std::uint32_t budget)
+{
+    std::lock_guard<std::recursive_mutex> guard(g_generator_mutex);
+    const bool previous=g_generator_patch.active;
+    if(!g_generator_patch.Apply(true,WriteCode)) {
+        Log("Could not enable manual owned-cargo generation; skipped safely.");return false;
+    }
+    {
+        ManualGenerationScope manual(g_manual_call,g_generator_attempts,budget);
+        g_original_generator(company,economy);
+    }
+    if(!g_generator_patch.Apply(previous,WriteCode))Log("Could not restore the previous owned-cargo policy.");
+    return true;
+}
 #ifdef CARGO_CONTROL_CUSTOM_JOBS
 void PrepareSpecificOwned(std::uintptr_t company,std::uintptr_t economy) {
     auto& offers=*reinterpret_cast<GameVector*>(company+0xa0);
@@ -139,8 +166,7 @@ void GenerateSpecificOwned(std::uintptr_t company,std::uintptr_t economy) {
     RestoreValue expiry{g_auto_expiry,g_auto_expiry},seed{g_manual_seed,g_manual_seed};
     const auto now=*reinterpret_cast<const std::uint32_t*>(economy+0x19c);
     g_auto_expiry=now+48u*60u;g_manual_seed=static_cast<std::uint32_t>(GetTickCount64());
-    ManualGenerationScope manual(g_manual_call,g_generator_attempts,1);
-    g_original_generator(company,economy);
+    GenerateManualCargo(company,economy,1);
 }
 #endif
 
@@ -162,14 +188,32 @@ void __fastcall KeepLiveOffers(GameVector* offers)
 
 void __fastcall GenerateAutomaticCargo(std::uintptr_t company, std::uintptr_t economy)
 {
+    std::lock_guard<std::recursive_mutex> guard(g_generator_mutex);
     if (!company || !economy) return;
-    auto& offers = *reinterpret_cast<GameVector*>(company + 0xA0);
-    if (!ValidOfferVector(offers)) return;
-    if (offers.count) MatchTrailer(offers, economy);
-    const auto now = *reinterpret_cast<const std::uint32_t*>(economy + 0x19c);
-    RefillEmptyOwnedOffers(offers, now, [&] {
-        g_original_generator(company, economy);
-    }, ReleaseOffers);
+    const auto mode=overlay_ui::GenerationMode();
+    const bool applied=DispatchOwnedGeneration(mode,
+        [](bool optimized){return g_generator_patch.Apply(optimized,WriteCode);},
+        [&]{
+            // Stock must not run our preservation, timers or trailer invalidation.
+            // Forget cached associations so a later optimized call starts fresh.
+            g_offer_trailers.erase(company+0xA0);
+            g_original_generator(company,economy);
+        },[&]{
+            auto& offers = *reinterpret_cast<GameVector*>(company + 0xA0);
+            if (!ValidOfferVector(offers)) return;
+            if (offers.count) MatchTrailer(offers, economy);
+            const auto now = *reinterpret_cast<const std::uint32_t*>(economy + 0x19c);
+            RefillEmptyOwnedOffers(offers, now, [&] {
+                g_original_generator(company, economy);
+            }, ReleaseOffers);
+        },[&]{
+            // Retire expired offers without making a native selection attempt.
+            auto& offers=*reinterpret_cast<GameVector*>(company+0xA0);
+            if(!ValidOfferVector(offers))return;
+            if(offers.count)MatchTrailer(offers,economy);
+            RemoveExpiredOffers(offers,*reinterpret_cast<const std::uint32_t*>(economy+0x19c),ReleaseOffers);
+        });
+    if(!applied)Log("Could not switch owned-cargo generation policy; skipped safely.");
 }
 
 bool InstallAutomaticCargoHook()
@@ -227,23 +271,26 @@ bool PatchGeneratorBudget()
         VirtualFree(g_clear_stub, 0, MEM_RELEASE); g_clear_stub = nullptr; return false;
     }
     g_budget_unwind_registered = true;
-    std::memcpy(g_original_call.data(), call, 5);
-    std::memcpy(g_original_budget.data(), budget_instruction, g_original_budget.size());
+    g_generator_patch={};
+    g_generator_patch.clear=call;g_generator_patch.budget=branch;
+    std::memcpy(g_generator_patch.original_clear.data(),call,5);
+    std::memcpy(g_generator_patch.original_budget.data(),branch,11);
     unsigned char replacement[5] = {0xE8};
     const auto relative = static_cast<std::int32_t>(reinterpret_cast<std::uintptr_t>(g_clear_stub) - reinterpret_cast<std::uintptr_t>(call + 5));
     std::memcpy(replacement + 1, &relative, 4);
-    const unsigned char nops[2] = {0x90, 0x90};
     std::array<unsigned char,9> budget_call{}; budget_call.fill(0x90); budget_call[0] = 0xe8;
     const auto budget_relative = static_cast<std::int32_t>(reinterpret_cast<std::uintptr_t>(budget_stub) - reinterpret_cast<std::uintptr_t>(budget_instruction + 5));
     std::memcpy(budget_call.data()+1, &budget_relative, 4);
+    std::memcpy(g_generator_patch.modified_clear.data(),replacement,5);
+    g_generator_patch.modified_budget.fill(0x90);
+    std::memcpy(g_generator_patch.modified_budget.data()+2,budget_call.data(),9);
     g_generator_attempts = 1;
     // Roll back all sites if any write fails.
-    if (!WriteCode(call, replacement, 5) || !WriteCode(branch, nops, 2) ||
-        !WriteCode(budget_instruction, budget_call.data(), budget_call.size())) {
-        const unsigned char original_branch[2] = {0x73, 0x0B};
-        WriteCode(call, g_original_call.data(), 5);
-        WriteCode(branch, original_branch, 2);
-        WriteCode(budget_instruction, g_original_budget.data(), g_original_budget.size());
+    if (!g_generator_patch.Apply(true,WriteCode)) {
+        if(!g_generator_patch.healthy){
+            // A rollback failure must never leave a jump to freed memory.
+            g_patched=true;Log("Generator patch rollback failed; bridge retained.");return false;
+        }
         RtlDeleteFunctionTable(&g_budget_function); g_budget_unwind_registered = false;
         VirtualFree(g_clear_stub, 0, MEM_RELEASE); g_clear_stub = nullptr;
         return false;
@@ -255,10 +302,9 @@ bool PatchGeneratorBudget()
 void RestoreCode()
 {
     if (!g_patched) return;
-    const unsigned char branch[2] = {0x73, 0x0B};
-    WriteCode(reinterpret_cast<void*>(g_module_base + g_profile->clear_call), g_original_call.data(), 5);
-    WriteCode(reinterpret_cast<void*>(g_module_base + g_profile->attempt_branch), branch, 2);
-    WriteCode(reinterpret_cast<void*>(g_module_base + g_profile->attempt_branch + 2), g_original_budget.data(), g_original_budget.size());
+    if(!g_generator_patch.Apply(false,WriteCode)) {
+        Log("Could not restore generator code; bridge retained to avoid dangling calls.");return;
+    }
     g_generator_attempts = 1;
     if (g_budget_unwind_registered) { RtlDeleteFunctionTable(&g_budget_function); g_budget_unwind_registered = false; }
     VirtualFree(g_clear_stub, 0, MEM_RELEASE); g_clear_stub = nullptr; g_patched = false;
@@ -294,6 +340,13 @@ bool InitializeProfile()
         return false;
     }
 #ifdef CARGO_CONTROL_CUSTOM_JOBS
+#ifdef CARGO_CONTROL_DIRECT_PICKUP
+    const auto& pickup=g_game==GameKind::ATS?direct_pickup::ats:direct_pickup::ets;
+    direct_pickup::active=&pickup;
+    direct_pickup::supported=(g_game==GameKind::ETS2 || g_game==GameKind::ATS) && nt->OptionalHeader.SizeOfImage==pickup.image &&
+        direct_pickup::ReferenceBuild(exe.c_str(),pickup) && direct_pickup::Layout(g_module_base,pickup);
+    Log(direct_pickup::supported?"Native pickup: reference build verified.":"Native pickup disabled: unsupported build.");
+#endif
     g_creation_code={};
     if(!ResolveCreationCode(reinterpret_cast<const unsigned char*>(g_module_base),nt->OptionalHeader.SizeOfImage,*g_profile,g_creation_code,reason))
         Log(("Custom job creation disabled before patching: "+reason).c_str());
@@ -444,12 +497,10 @@ void TickOwnedRefresh(std::uintptr_t economy){
             g_manual_seed = static_cast<std::uint32_t>(
                 (real_now + i * 2654435761ULL + attempt * 2246822519ULL + g_limit.Used() * 3266489917ULL) % 1000000);
             {
-                ManualGenerationScope manual(g_manual_call, g_generator_attempts, budget);
 #ifdef CARGO_CONTROL_CUSTOM_JOBS
                 custom_jobs::creation::ManualMarketScope market_scope;
 #endif
-                g_original_generator(company, economy);
-                ++native_calls;
+                if(GenerateManualCargo(company, economy, budget))++native_calls;
             }
             for (std::uint64_t n = 0; n < timer_count; ++n) timers[n] = deadline;
             for (auto n = old_count; n < offers->count; ++n) {
@@ -516,22 +567,71 @@ void OnFrameStart(const scs_event_t, const void* info, const scs_context_t)
     EconomySnapshot snapshot{};
     const bool valid = ReadEconomySnapshot(economy, snapshot);
     const bool restarted = frame && (frame->flags & SCS_TELEMETRY_FRAME_START_FLAG_timer_restart);
-    if (restarted ||
-        (g_last_economy && economy != g_last_economy)) ResetSession();
-    if (valid && (restarted || economy != g_last_economy || g_offer_trailers.empty())) {
+    const bool session_changed = restarted || (g_last_economy && economy != g_last_economy);
+#ifdef CARGO_CONTROL_CUSTOM_JOBS
+    convoy_point::truck.Frame(!valid || session_changed || economy!=g_last_economy);
+    // The SDK dispatches configuration updates before FRAME_START.
+    if(session_changed && !g_job_configuration_this_frame) shared_jobs::SetCurrentJob({});
+    g_job_configuration_this_frame=false;
+#endif
+    if (session_changed) ResetSession();
+    if (session_changed || economy != g_last_economy) {
         g_offer_trailers.clear();
+        g_seed_offer_trailers = true;
+    }
+    if (valid && g_seed_offer_trailers) {
+        g_seed_offer_trailers = false;
         const auto key = TrailerKey(economy);
-        const auto array = *reinterpret_cast<std::uintptr_t*>(economy + 0x28);
-        const auto count = *reinterpret_cast<std::uint64_t*>(economy + 0x30);
-        if (key && ValidCompanyList(array, count)) {
-            const auto* companies = reinterpret_cast<const std::uintptr_t*>(array);
-            for (std::uint64_t i = 0; i < count; ++i)
+        if (key) {
+            const auto* companies = reinterpret_cast<const std::uintptr_t*>(snapshot.companies);
+            for (std::uint64_t i = 0; i < snapshot.count; ++i)
                 if (companies[i]) g_offer_trailers[companies[i] + 0xA0] = key;
         }
     }
     g_last_economy = economy;
     notifications::Tick();
-    const bool ready = g_readiness.Observe(snapshot, valid, restarted);
+    // Both the career dashboard and the startup screen can pause simulation.
+    // Authorize actions from the loaded economy's session boundary, regardless of pause.
+    const bool running=frame && !session_changed && g_last_physics && frame->paused_simulation_time>g_last_physics;
+    g_last_physics=frame ? frame->paused_simulation_time : 0;
+    const bool ready = g_readiness.Observe(economy, snapshot, valid, session_changed, running);
+    if(session_changed)Log(economy?"Session transition: economy present.":"Session transition: waiting for economy and gameplay.");
+    overlay_ui::SetSessionReady(ready);
+#if defined(CARGO_CONTROL_DIRECT_PICKUP) && defined(CARGO_CONTROL_CUSTOM_JOBS)
+    static std::optional<direct_pickup::Request> verifying;
+    auto native_notice=[](const char* log,const wchar_t* en,const wchar_t* ru){
+        Log(log);
+        overlay_ui::Notify(notifications::Translate(L"Pickup",en,ru));
+    };
+    if(verifying){
+        const auto pos=convoy_point::truck.Snapshot();
+        if(!ready || session_changed || verifying->session!=custom_jobs::Snapshot()->session)verifying.reset();
+        else if(pos && direct_pickup::Arrived(*pos,verifying->target)){
+            native_notice("Native pickup: position and heading verified.",L"Truck moved. Check clearance before driving.",L"Тягач перемещён. Перед выездом проверьте место вокруг прицепа.");
+            verifying.reset();
+        }else if(direct_pickup::Clock::now()>verifying->expires){
+            native_notice("Native pickup: position not confirmed.",L"Check truck position.",L"Проверьте позицию и направление тягача.");
+            verifying.reset();
+        }
+    }
+    if(auto r=direct_pickup::Take()){
+        DWORD pid=0;
+        GetWindowThreadProcessId(GetForegroundWindow(),&pid);
+        if((r->until && std::time(nullptr)>=r->until) || !ready || !running || session_changed || verifying || pid!=GetCurrentProcessId() ||
+           r->session!=custom_jobs::Snapshot()->session || direct_pickup::Clock::now()>r->expires ||
+           !convoy_point::truck.Snapshot() || custom_jobs::ScanBusy() || OwnedRefreshBusy() || freight::Busy()){
+            native_notice("Native pickup: request discarded.",L"Stop the truck and unpause.",L"Остановитесь и снимите игру с паузы.");
+        }else{
+            Log("Native pickup: requesting placement with occupancy check.");
+            if(direct_pickup::Move(g_module_base,r->target)){
+                Log("Native pickup: waiting for telemetry.");
+                r->expires=direct_pickup::Clock::now()+std::chrono::seconds(8);
+                verifying=*r;
+            }else native_notice("Native pickup: placement rejected.",L"Move cancelled. The pickup may be occupied.",L"Перемещение отменено. Возможно, на базе недостаточно места.");
+            return;
+        }
+    }
+#endif
 #ifdef CARGO_CONTROL_COACHES
     const bool coaches_was_busy=coaches::Busy();coaches::Observe(economy,ready);
     if(coaches_was_busy&&!coaches::Busy()){overlay_ui::FinishAction();return;}
@@ -607,7 +707,7 @@ void OnFrameStart(const scs_event_t, const void* info, const scs_context_t)
 #endif
     else if (action == 1) {
 #ifdef CARGO_CONTROL_CUSTOM_JOBS
-        if(!custom_jobs::Snapshot()->owned_trailer_attached)
+        if(!custom_jobs::OwnedTrailerAttached(economy))
             notifications::Show(notifications::Translate(L"AttachTrailer",L"Attach your own trailer to refresh its cargo.",L"Прицепите собственный прицеп для обновления грузов."));
         else
 #endif
@@ -617,7 +717,12 @@ void OnFrameStart(const scs_event_t, const void* info, const scs_context_t)
 #ifdef CARGO_CONTROL_CUSTOM_JOBS
     else if(action==3 && g_enabled){custom_jobs::Scan(economy);overlay_ui::SetProgress(custom_jobs::ScanDone(),custom_jobs::ScanTotal());finish.reopen=true;}
     else if (action == 4 && g_enabled) {
-        const auto result=custom_jobs::ExecuteCreation(economy);
+        std::uint64_t receipt=0;
+        const auto result=custom_jobs::ExecuteCreation(economy,&receipt);
+        if(receipt && result.status==custom_jobs::CreateStatus::ReplaceRequired){
+            finish.reopen=true;
+            return;
+        }
         const auto text=custom_jobs::CreationMessage(result,notifications::Russian());
         const int length=MultiByteToWideChar(CP_UTF8,0,text.data(),static_cast<int>(text.size()),nullptr,0);
         std::wstring message(length,L'\0');
@@ -627,13 +732,28 @@ void OnFrameStart(const scs_event_t, const void* info, const scs_context_t)
 #endif
 
 }
-void OnPaused(const scs_event_t, const void*, const scs_context_t) { g_driving = false; }
 #ifdef CARGO_CONTROL_CUSTOM_JOBS
+void OnJobConfiguration(const scs_event_t,const void* info,const scs_context_t) {
+    const auto* config=static_cast<const scs_telemetry_configuration_t*>(info);
+    if(!config || !config->id || std::strcmp(config->id,SCS_TELEMETRY_CONFIG_job)!=0) return;
+    shared_jobs::SetCurrentJob(shared_jobs::ReadCurrentFreight(config->attributes,g_game==GameKind::ATS));
+    g_job_configuration_this_frame=true;
+}
+
+void OnTruckPlacement(const scs_string_t,scs_u32_t,const scs_value_t* value,scs_context_t){
+    if(!value || value->type!=SCS_VALUE_TYPE_dplacement){convoy_point::truck.Position({});return;}
+    const auto& p=value->value_dplacement;
+    convoy_point::truck.Position({p.position.x,p.position.y,p.position.z,p.orientation.heading});
+}
+void OnTruckSpeed(const scs_string_t,scs_u32_t,const scs_value_t* value,scs_context_t){
+    convoy_point::truck.Speed(value && value->type==SCS_VALUE_TYPE_float?value->value_float.value:1.f);
+}
 void OnTrailerConnected(const scs_string_t,const scs_u32_t,const scs_value_t* const value,const scs_context_t){
-    custom_jobs::SetTrailerConnected(value && value->type==SCS_VALUE_TYPE_bool && value->value_bool.value);
+    if (custom_jobs::SetTrailerConnected(value && value->type==SCS_VALUE_TYPE_bool && value->value_bool.value)
+        && g_offer_trailers.empty())
+        g_seed_offer_trailers = true;
 }
 #endif
-void OnStarted(const scs_event_t, const void*, const scs_context_t) { g_driving = true; freight::PrepareForDriving(); }
 } // namespace
 
 SCSAPI_RESULT scs_telemetry_init(const scs_u32_t version, const scs_telemetry_init_params_t* const params)
@@ -646,13 +766,19 @@ SCSAPI_RESULT scs_telemetry_init(const scs_u32_t version, const scs_telemetry_in
     g_log = p->common.log;
     const auto* events = p->register_for_event;
     if (!events) return SCS_RESULT_generic_error;
-    if (events(SCS_TELEMETRY_EVENT_frame_start, OnFrameStart, nullptr) != SCS_RESULT_ok ||
-        events(SCS_TELEMETRY_EVENT_paused, OnPaused, nullptr) != SCS_RESULT_ok ||
-        events(SCS_TELEMETRY_EVENT_started, OnStarted, nullptr) != SCS_RESULT_ok) {
+    if (events(SCS_TELEMETRY_EVENT_frame_start, OnFrameStart, nullptr) != SCS_RESULT_ok) {
         return SCS_RESULT_generic_error;
     }
     g_enabled = InitializeProfile();
 #ifdef CARGO_CONTROL_CUSTOM_JOBS
+    if(events(SCS_TELEMETRY_EVENT_configuration,OnJobConfiguration,nullptr)!=SCS_RESULT_ok)
+        Log("Job configuration telemetry unavailable; active freight cannot be shared.");
+    convoy_point::truck.Frame(true);
+    const auto flags=SCS_TELEMETRY_CHANNEL_FLAG_each_frame|SCS_TELEMETRY_CHANNEL_FLAG_no_value;
+    if(!p->register_for_channel ||
+       p->register_for_channel("truck.world.placement",SCS_U32_NIL,SCS_VALUE_TYPE_dplacement,flags,OnTruckPlacement,nullptr)!=SCS_RESULT_ok ||
+       p->register_for_channel("truck.speed",SCS_U32_NIL,SCS_VALUE_TYPE_float,flags,OnTruckSpeed,nullptr)!=SCS_RESULT_ok)
+        Log("Truck position or speed unavailable for convoy pickup.");
     if(!p->register_for_channel || p->register_for_channel("trailer.connected",SCS_U32_NIL,SCS_VALUE_TYPE_bool,0,OnTrailerConnected,nullptr)!=SCS_RESULT_ok)
         Log("Trailer connection telemetry unavailable; owned-trailer actions require a confirmed connection.");
 #endif
@@ -669,6 +795,7 @@ SCSAPI_VOID scs_telemetry_shutdown(void)
 #endif
     CancelOwnedRefresh();freight::Cancel();
 #ifdef CARGO_CONTROL_CUSTOM_JOBS
+    g_job_configuration_this_frame=false;
     delivery_time::Shutdown();
     custom_jobs::Shutdown();
 #endif
@@ -677,11 +804,11 @@ SCSAPI_VOID scs_telemetry_shutdown(void)
     freight::Shutdown();
     RestoreCode();
     notifications::Shutdown();
-    g_limit.Reset(); g_auto_expiry = 0; g_readiness = {};
+    g_limit.Reset(); g_auto_expiry = 0; g_readiness = {}; g_last_physics=0;
     g_last_economy = 0; g_hotkey_was_down = false;
     g_offer_trailers.clear();
+    g_seed_offer_trailers = true;
     g_enabled = false;
-    g_driving = false;
     g_log = nullptr;
 }
 

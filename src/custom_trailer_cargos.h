@@ -1,6 +1,7 @@
 #pragma once
 #include "custom_job_catalog.h"
 #include <cmath>
+#include <string_view>
 
 namespace custom_jobs {
 enum class TrailerCargoStatus { Unsupported, NoTrailer, Ready, Failed };
@@ -17,6 +18,24 @@ inline std::vector<std::string> AvailableCargos(const Catalog& catalog,const Com
     else if(all_cargos){for(const auto& cargo:catalog.cargos)result.push_back(cargo.id);}
     else if(company)result=company->outgoing;
     return result;
+}
+
+inline std::vector<std::string> RouteCargos(const Catalog& catalog,const Company* origin,bool owned,
+                                           const TrailerCargos& filter,bool all_cargos,
+                                           const std::string& city,const std::string& region,
+                                           const std::string& destination,const std::function<bool(const Company&)>& eligible={}) {
+    auto cargos=AvailableCargos(catalog,origin,owned,filter,all_cargos);
+    if(owned || all_cargos || city.empty() || cargos.empty()) return cargos;
+    std::set<std::string_view> accepted;
+    for(const auto& base:catalog.companies) {
+        if(&base==origin || (eligible && !eligible(base)) || base.city!=city || !InRegion(base,region) ||
+           (!destination.empty() && base.id!=destination)) continue;
+        accepted.insert(base.incoming.begin(),base.incoming.end());
+    }
+    cargos.erase(std::remove_if(cargos.begin(),cargos.end(),[&](const auto& cargo){
+        return accepted.count(cargo)==0;
+    }),cargos.end());
+    return cargos;
 }
 // Same physical body/load checks as the validated native candidate routine.
 // Random-market probability, skills and trailer country lists are not inputs.

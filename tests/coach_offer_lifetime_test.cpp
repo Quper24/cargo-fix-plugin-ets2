@@ -1,4 +1,5 @@
 #include "coach_offer_lifetime.h"
+#include "coach_route.h"
 #include <array>
 #include <cstdio>
 #include <cstdlib>
@@ -21,6 +22,13 @@ struct Station {
     void Reload(){for(unsigned i=0;i<offers.count;++i)Check(serialized.count(offers.data[i])==1);Check(events.size()==offers.count);}
 };
 int main(){
+    using namespace coaches;
+    Check(DepartureMinutes(0,0)==0 && DepartureMinutes(10,0)==600);
+    Check(DepartureMinutes(23,59)==1439 && DepartureMinutes(17,35)==1055);
+    Check(DefaultDeparture==600 && ValidDeparture(DefaultDeparture));
+    Check(!ValidDeparture(-1) && !ValidDeparture(1440));
+    Check(!ValidDeparture(DepartureMinutes(24,0)) && !ValidDeparture(DepartureMinutes(8,60)));
+    Check(!ValidDeparture(DepartureMinutes(-1,59)));
     for(unsigned slot:{0u,5u,9u}){
         Station station;station.selected=100+slot;station.serialized.insert(999);
         coaches::ReplaceOffer(station.offers,slot,999,[&]{station.Clear();});station.Schedule();

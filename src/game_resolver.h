@@ -14,6 +14,8 @@ bool ResolveGameProfile(const unsigned char* image, std::size_t size, GameKind g
                         GameProfile& out, std::string& reason);
 // Read-only session catalog: resolve the token pools by checked code/flow,
 // independently of executable hashes and patch/build version numbers.
+struct SkillLayout { bool cargo=false, driver=false, distance=false; };
+SkillLayout ResolveSkillLayout(const unsigned char* bytes, std::size_t size);
 bool ResolveCatalogPools(const unsigned char* image, std::size_t size,
                          std::uint32_t& pools_rva, std::string& reason);
 struct CatalogNameCode {

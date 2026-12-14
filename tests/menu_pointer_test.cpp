@@ -1,7 +1,16 @@
 #include "menu_pointer.h"
+#include "menu_keyboard.h"
 #include <cstdlib>
 void Check(bool ok) { if(!ok) std::abort(); }
 int main() {
+    Check(!MenuConsumesKeyboardMessage(WM_SYSKEYUP, VK_MENU));
+    Check(!MenuConsumesKeyboardMessage(WM_SYSKEYDOWN, VK_MENU));
+    Check(!MenuConsumesKeyboardMessage(WM_KEYUP, 'A'));
+    Check(!MenuConsumesKeyboardMessage(WM_KEYUP, VK_CONTROL));
+    Check(MenuConsumesKeyboardMessage(WM_KEYDOWN, 'A'));
+    Check(MenuConsumesKeyboardMessage(WM_SYSKEYDOWN, VK_F9));
+    Check(MenuConsumesKeyboardMessage(WM_CHAR, 'a'));
+    Check(!MenuConsumesKeyboardMessage(WM_INPUT, 0));
     MenuPointer cursor;cursor.Begin(1000,700);
     DIMOUSESTATE2 data{};data.lX=120;data.lY=-80;data.lZ=120;data.rgbButtons[0]=0x80;
     Check(cursor.State(&data,sizeof(data)));
