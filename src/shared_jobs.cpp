@@ -543,9 +543,9 @@ bool LoadBadge(const Company& company){
     if(!Enabled()||!ValidUuid(company.id)||company.number<=0)return false;
     return Start([site=*endpoint,company]{
         const std::wstring id(company.id.begin(),company.id.end());
-        auto r=Request(site,L"GET",L"vtcs/"+id+L"/logo",{},{},16384);
+        auto r=Request(site,L"GET",L"vtcs/"+id+L"/logo?size=256",{},{},256*256*4);
         Result result(Status::Ok);
-        if(r.status==200&&r.json.size()==16384)result.code=std::move(r.json);
+        if(r.status==200 && (r.json.size()==64*64*4 || r.json.size()==256*256*4))result.code=std::move(r.json);
         return result;
     });
 }

@@ -46,7 +46,8 @@ inline CurrentJob ReadCurrentFreight(const scs_named_value_t* attributes,bool am
         else if(name==SCS_TELEMETRY_CONFIG_ATTRIBUTE_destination_city_id) destination_city=value;
         else if(name==SCS_TELEMETRY_CONFIG_ATTRIBUTE_cargo_id) cargo=value;
     }
-    if(special || (!market.empty() && market!="freight_market" && market!="cargo_market"))
+    const bool shareable_market=market=="freight_market" || market=="cargo_market" || market=="quick_job";
+    if(special || (!market.empty() && !shareable_market))
         return {CurrentStatus::Unsupported,{}};
     using namespace current_freight;
     StripPrefix(cargo,"cargo.");

@@ -6,6 +6,9 @@ namespace coach_probe {
 struct Instruction {unsigned char bytes[15];unsigned char size,offset,width,kind;short next,target,callee,symbol;};
 struct Signature {const char* name;const Instruction* instructions;std::size_t count;};
 #include "coaches_signatures_162.inc"
+namespace updated {
+#include "coaches_signatures_162_4_2.inc"
+}
 inline void RequireAt(bool value,int line){if(!value){std::fprintf(stderr,"Coach native builder probe failed: line %d\n",line);std::exit(20);}}
 #define Require(value) RequireAt((value),__LINE__)
 template<class T>T Read(const void* ptr,unsigned offset){T value{};std::memcpy(&value,static_cast<const unsigned char*>(ptr)+offset,sizeof(value));return value;}
@@ -32,7 +35,9 @@ inline std::vector<std::uint32_t> Addresses(const std::vector<unsigned char>& im
 }
 inline void Run(const std::vector<unsigned char>& image,const CoachesCode& code){
     auto* memory=static_cast<unsigned char*>(VirtualAlloc(nullptr,16384,MEM_COMMIT|MEM_RESERVE,PAGE_READWRITE));Require(memory!=nullptr);
-    const auto& app=signatures[append_index];const auto& val=signatures[validate_index];const auto& clr=signatures[clear_vector_index];
+    const bool newer=code.departure_offset==0xec;
+    const auto* layout=newer?updated::signatures:signatures;
+    const auto& app=layout[append_index];const auto& val=layout[validate_index];const auto& clr=layout[clear_vector_index];
     auto app_pc=Addresses(image,app,code.append),val_pc=Addresses(image,val,code.validate);
     constexpr unsigned validation=0x1000;unsigned stub=0x2000,constant=0x3000;
     auto relocate=[&](const Signature& sig,const std::vector<std::uint32_t>& pc,unsigned output){
@@ -53,9 +58,9 @@ inline void Run(const std::vector<unsigned char>& image,const CoachesCode& code)
                     const auto relative=pc[n]-root;
                     if(&sig==&val || &sig==&clr)function=reinterpret_cast<std::uintptr_t>(IgnoreDiagnostic);
                     else{
-                        if(relative==0x7c)function=reinterpret_cast<std::uintptr_t>(PushTarget);
-                        if(relative==0x8a)function=reinterpret_cast<std::uintptr_t>(PushDistance);
-                        if(relative==0x158)function=reinterpret_cast<std::uintptr_t>(Duration);
+                        if(relative==(newer?0x88:0x7c))function=reinterpret_cast<std::uintptr_t>(PushTarget);
+                        if(relative==(newer?0x95:0x8a))function=reinterpret_cast<std::uintptr_t>(PushDistance);
+                        if(relative==(newer?0x1a9:0x158))function=reinterpret_cast<std::uintptr_t>(Duration);
                     }
                     Require(stub+16<0x3000);memory[stub]=0x48;memory[stub+1]=0xb8;std::memcpy(memory+stub+2,&function,8);memory[stub+10]=0xff;memory[stub+11]=0xe0;
                     destination=reinterpret_cast<std::uintptr_t>(memory+stub);stub+=16;
@@ -80,25 +85,26 @@ inline void Run(const std::vector<unsigned char>& image,const CoachesCode& code)
     Require(Read<unsigned>(lifetime_offers[0].data(),8)==0x80000001); // Ref survived; destructive callback still ran.
     Require(Read<unsigned>(lifetime_offers[1].data(),16)==1 && Read<unsigned>(lifetime_offers[2].data(),16)==1);
     std::puts("Native Coaches clear destroys retained objects; replacement now clears only the removed offer.");
-    alignas(16) std::array<unsigned char,0x128> planner{};
+    alignas(16) std::array<unsigned char,0x150> planner{};
     std::array<unsigned char,0x90> settings{};Write<unsigned>(settings.data(),0x40,55);Write<unsigned>(settings.data(),0x3c,0);
     Write<std::uintptr_t>(planner.data(),8,reinterpret_cast<std::uintptr_t>(settings.data()));Write<unsigned>(planner.data(),0x1c,23);Write<unsigned>(planner.data(),0x20,23);
     std::array<std::array<unsigned char,0x70>,24> stops{};std::array<std::array<unsigned char,24>,23> rows{};
-    std::array<std::array<std::uint64_t,2>,32> targets{};std::array<std::array<unsigned,32>,4> numbers{};
+    std::array<std::array<std::uint64_t,2>,32> targets{};std::array<std::array<unsigned,32>,5> numbers{};
     Vector target_vector;target_vector.data=targets.data();std::memcpy(planner.data()+0x28,&target_vector,sizeof(target_vector));
-    const unsigned offsets[]={0x50,0x78,0xa0,0xc8};
-    for(unsigned i=0;i<4;++i){Vector vector;vector.data=numbers[i].data();std::memcpy(planner.data()+offsets[i],&vector,sizeof(vector));}
+    const unsigned offsets[]={0x50,0x78,0xa0,0xc8,0xf0};
+    const unsigned vector_count=newer?5:4;
+    for(unsigned i=0;i<vector_count;++i){Vector vector;vector.data=numbers[i].data();std::memcpy(planner.data()+offsets[i],&vector,sizeof(vector));}
     for(unsigned i=0;i<stops.size();++i){Write<unsigned>(stops[i].data(),8,0x80000001);Write<std::uint64_t>(stops[i].data(),0x20,0x1234);Write<std::uint64_t>(stops[i].data(),0x28,i+1);}
-    Write<std::uintptr_t>(planner.data(),0x10,reinterpret_cast<std::uintptr_t>(stops[0].data()));Write<std::uintptr_t>(planner.data(),0xf0,reinterpret_cast<std::uintptr_t>(stops[0].data()));
+    Write<std::uintptr_t>(planner.data(),0x10,reinterpret_cast<std::uintptr_t>(stops[0].data()));Write<std::uintptr_t>(planner.data(),newer?0x118:0xf0,reinterpret_cast<std::uintptr_t>(stops[0].data()));
     for(unsigned i=0;i<rows.size();++i){
         Write<std::uintptr_t>(rows[i].data(),0,reinterpret_cast<std::uintptr_t>(stops[i+1].data()));Write<unsigned short>(rows[i].data(),8,100+i);Write<unsigned short>(rows[i].data(),0xa,0xffff);Write<unsigned short>(rows[i].data(),0x10,120+i);
         const bool more=reinterpret_cast<bool(__fastcall*)(void*,void*)>(memory)(planner.data(),rows[i].data());Require(more==(i+1<23));
     }
     Require(Read<std::uint64_t>(planner.data(),0x38)==23);
-    for(unsigned i=0;i<4;++i)Require(Read<std::uint64_t>(planner.data(),offsets[i]+16)==23);
+    for(unsigned i=0;i<vector_count;++i)Require(Read<std::uint64_t>(planner.data(),offsets[i]+16)==23);
     for(unsigned i=0;i<23;++i){Require(targets[i][1]==i+2);Require(numbers[0][i]==100+i);Require(numbers[2][i]==0);Require(numbers[3][i]==120+i);}
     Require(reinterpret_cast<bool(__fastcall*)(void*)>(memory+validation)(planner.data()));
-    Write<unsigned>(planner.data(),0x118,Read<unsigned>(planner.data(),0x114));Require(!reinterpret_cast<bool(__fastcall*)(void*)>(memory+validation)(planner.data()));
+    Write<unsigned>(planner.data(),newer?0x140:0x118,Read<unsigned>(planner.data(),newer?0x13c:0x114));Require(!reinterpret_cast<bool(__fastcall*)(void*)>(memory+validation)(planner.data()));
     Require(VirtualFree(memory,0,MEM_RELEASE)!=0);
     std::puts("Native Coaches append/validate built 23 ordered legs (24 points); ferry rejection checked. Engine services use fixtures.");
 }

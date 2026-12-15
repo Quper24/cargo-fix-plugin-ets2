@@ -41,12 +41,24 @@ int main() {
         Check(owned.job.origin==active.job.origin && owned.job.destination==active.job.destination);
         Check(owned.job.cargo==active.job.cargo && owned.job.all_cargos);
     }
-    for(auto market:{"quick_job","external_contracts","external_market"}) {
+    fields[0].value.value_string.value="quick_job";
+    for(bool american:{false,true}) {
+        const auto agency=ReadCurrentFreight(fields,american);
+        Check(agency.status==CurrentStatus::Shareable && agency.job.american==american);
+        Check(agency.job.origin==active.job.origin && agency.job.destination==active.job.destination);
+        Check(agency.job.cargo==active.job.cargo && agency.job.all_cargos);
+    }
+    fields[1].value.value_string.value=nullptr;
+    Check(ReadCurrentFreight(fields,false).status==CurrentStatus::Incomplete);
+    fields[1].value.value_string.value="m0d_depot";
+
+    for(auto market:{"external_contracts","external_market"}) {
         fields[0].value.value_string.value=market;
         Check(ReadCurrentFreight(fields,false).status==CurrentStatus::Unsupported);
     }
 
     fields[0].value.value_string.value="cargo_market";
+    fields[0].value.value_string.value="quick_job";
     fields[6].name=SCS_TELEMETRY_CONFIG_ATTRIBUTE_special_job;
     fields[6].value.type=SCS_VALUE_TYPE_bool;
     fields[6].value.value_bool.value=1;

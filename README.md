@@ -1,6 +1,6 @@
-# Cargo Control 2.5.9
+# Cargo Control 2.5.12
 
-Создавайте заказы, делитесь ими по коду и организуйте конвои ВТК. В версии 2.5.9 можно передавать точку сбора вместе с заказом и перемещаться к месту сбора до начала рейса.
+Создавайте заказы, делитесь ими по коду и организуйте конвои ВТК. Версия 2.5.12 поддерживает автобусы в ETS2 1.62.4.2 и обмен текущими заказами агентств.
 
 Плагин для **American Truck Simulator** и **Euro Truck Simulator 2**, Windows x64, DirectX 11. Меню по умолчанию: **Ctrl+Alt+F9**; сочетание можно изменить на вкладке «Настройки».
 
@@ -14,7 +14,7 @@
 - В ETS2 добавляет вкладку **Автобусы**: массовое обновление рейсов штатным генератором и ручной маршрут из 2–24 точек, включая отправление и конечную остановку.
 - Замена одного предложения при создании разрешена автоматически, отдельных галочек подтверждения нет.
 
-[Скачать текущий релиз](https://github.com/Quper24/cargo-fix-plugin-ets2/releases/latest) · [Изменения после 1.4.0](release/release-notes-2.5.9.md) · [Совместимость](docs/version-compatibility.md)
+[Скачать текущий релиз](https://github.com/Quper24/cargo-fix-plugin-ets2/releases/latest) · [Изменения 2.5.12](release/release-notes-2.5.12.md) · [Изменения после 1.4.0](release/release-notes-2.5.9.md) · [Совместимость](docs/version-compatibility.md)
 
 ## Совместимость
 
@@ -32,7 +32,7 @@ cmake --build build-release --config Release
 ctest --test-dir build-release -C Release --output-on-failure
 ```
 
-Обычная сборка создаёт `CargoControl.dll` версии 2.5.9. Параметр `-DCARGO_CONTROL_DEVELOPMENT_BUILD=ON` создаёт `CargoControl-dev.dll` с пометкой dev. В каталоге плагинов игры оставляйте одну DLL Cargo Control.
+Обычная сборка создаёт `CargoControl.dll` версии 2.5.12. Параметр `-DCARGO_CONTROL_DEVELOPMENT_BUILD=ON` создаёт `CargoControl-dev.dll` с пометкой dev. В каталоге плагинов игры оставляйте одну DLL Cargo Control.
 
 Для локальной сборки используется `build-release`; её содержимое не входит в Git. Готовые выпуски находятся в `release`, журналы и снимки для проверки совместимости — в `diagnostics`, исследовательские отчёты — в `diagnostics/research`. SDK хранится в `vendor/download-sdk` и нужен для повторной сборки.
 

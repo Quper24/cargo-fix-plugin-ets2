@@ -38,6 +38,9 @@ namespace delivery_time162 {
 namespace coaches162 {
 #include "coaches_signatures_162.inc"
 }
+namespace coaches162updated {
+#include "coaches_signatures_162_4_2.inc"
+}
 namespace coaches162early {
 #include "coaches_signatures_162_early.inc"
 }
@@ -485,18 +488,20 @@ bool ResolveCoachesCode(const unsigned char* bytes,std::size_t size,GameKind gam
     using namespace coaches162;
     std::vector<std::uint32_t> roots;
     if(!ResolveCoachesLayout(image,signatures,std::size(signatures),symbol_count,roots,reason)&&
-       !ResolveCoachesLayout(image,coaches162early::signatures,std::size(coaches162early::signatures),coaches162early::symbol_count,roots,reason))return false;
+       !ResolveCoachesLayout(image,coaches162early::signatures,std::size(coaches162early::signatures),coaches162early::symbol_count,roots,reason)&&
+       !ResolveCoachesLayout(image,coaches162updated::signatures,std::size(coaches162updated::signatures),coaches162updated::symbol_count,roots,reason))return false;
     const PropertyCheck arrays[]={{"targets_distances",0x48,0x28},{"targets_times",0x70,0x28},
         {"targets_ferry_times",0x98,0x28},{"targets_base_times",0xc0,0x28}};
     const PropertyCheck stop[]={{"discovered",0x40,0x39},{"lines_offer",0x68,0x3e}};
     const PropertyCheck offer[]={{"type",0x10,0x3b},{"source",0x18,0x3f},{"saved_targets",0x120,2}};
-    const PropertyCheck timing[]={{"departure_time_of_day",0xe8,0x27},{"bus_name",0xf0,1},{"expiration_time",0x110,0x27}};
+    const std::uint32_t departure_offset=roots.size()==std::size(coaches162updated::signatures)?0xec:0xe8;
+    const PropertyCheck timing[]={{"departure_time_of_day",departure_offset,0x27},{"bus_name",0xf0,1},{"expiration_time",0x110,0x27}};
     if(!PropertyGroup(image,arrays,std::size(arrays))||!PropertyGroup(image,stop,std::size(stop))||
        !PropertyGroup(image,offer,std::size(offer))||!PropertyGroup(image,timing,std::size(timing))){reason="incompatible Coaches metadata";return false;}
     out={roots[fill_index],roots[clear_index],roots[generate_index],roots[planner_init_index],
          roots[prepare_index],roots[commit_index],roots[append_index],roots[validate_index],roots[factory_index],
          roots[schedule_index],roots[remove_events_index],roots[free_numbers_index],roots[free_targets_index],
-         roots[clear_vector_index],roots[stop_name_index]};
+         roots[clear_vector_index],roots[stop_name_index],departure_offset};
     reason.clear();return true;
 }
 bool ReadExecutableVersion(const wchar_t* path, ExecutableVersion& out) {

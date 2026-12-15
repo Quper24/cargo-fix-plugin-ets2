@@ -110,10 +110,13 @@ std::uintptr_t Route(std::uintptr_t source,std::uintptr_t target){
     return 0;
 }
 struct Planner {
-    alignas(16) std::array<unsigned char,0x128> data{};
+    alignas(16) std::array<unsigned char,0x150> data{};
     bool initialized=false;
     ~Planner(){if(initialized){
-        data[0xf8]=0;
+        const bool newer=code.departure_offset==0xec;
+        // The extra duration vector in 1.62.4.2 shifts the trailing planner fields.
+        data[newer?0x120:0xf8]=0;
+        if(newer)Native<void(__fastcall*)(void*)>(code.free_numbers)(data.data()+0xf0);
         for(auto offset:{0xc8,0xa0,0x78,0x50})Native<void(__fastcall*)(void*)>(code.free_numbers)(data.data()+offset);
         Native<void(__fastcall*)(void*)>(code.free_targets)(data.data()+0x28);
     }}
@@ -247,15 +250,15 @@ void Create(std::uintptr_t economy){
     // Override the generated value only on the new, unpublished offer.
     if(valid){
         const unsigned minutes=static_cast<unsigned>(request->departure);
-        Put<unsigned>(offer+0xe8,minutes);
-        valid=Get<unsigned>(offer+0xe8)==minutes;
+        Put<unsigned>(offer+code.departure_offset,minutes);
+        valid=Get<unsigned>(offer+code.departure_offset)==minutes;
     }
     std::size_t slot=0;
     for(std::size_t i=0;i<offers->count;++i)if(Get<unsigned>(offers->data[i]+0x10)==0){slot=i;break;}
     if(!valid||!Install(economy,from,slot,offer)){
         Release(offer,offers->vtable);Message("The coach route was rejected. Existing offers were preserved.","Не удалось создать рейс. Прежние предложения сохранены.");return;
     }
-    if(log)log(("Coaches manual offer installed: points="+std::to_string(ordered.size())+", slot="+std::to_string(slot)+", departure_minutes="+std::to_string(Get<unsigned>(offer+0xe8))+", source="+request->stops.front()).c_str());
+    if(log)log(("Coaches manual offer installed: points="+std::to_string(ordered.size())+", slot="+std::to_string(slot)+", departure_minutes="+std::to_string(Get<unsigned>(offer+code.departure_offset))+", source="+request->stops.front()).c_str());
     Message("Coach route created. Choose it at the departure station in the appropriate bus market.","Рейс создан. Выберите его на станции отправления на рынке для своего или предоставленного автобуса.");
 }
 void Refresh(std::uintptr_t economy){

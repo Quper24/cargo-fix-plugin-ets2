@@ -7,6 +7,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace shared_jobs {
 struct MoscowDateTime {
@@ -75,6 +76,54 @@ inline std::optional<std::pair<std::string,std::string>> LegWindow(
     return std::make_pair(*from,*until);
 }
 
+inline std::optional<int> ScheduleMinutes(std::string_view time){
+    if(time.size()!=5 || time[2]!=':')return {};
+    for(int i:{0,1,3,4})if(time[i]<'0' || time[i]>'9')return {};
+    const int hours=(time[0]-'0')*10+time[1]-'0', minutes=(time[3]-'0')*10+time[4]-'0';
+    if(hours>23 || minutes>59)return {};
+    return hours*60+minutes;
+}
+inline std::string ScheduleTime(int minutes){
+    minutes%=1440;
+    char text[6]{};
+    std::snprintf(text,sizeof(text),"%02d:%02d",minutes/60,minutes%60);
+    return text;
+}
+template<class Leg>
+void SetFollowingStart(Leg& next,const Leg& previous){
+    const auto start=ScheduleMinutes(previous.start),end=ScheduleMinutes(previous.end);
+    if(start && end && *end>*start)next.start=previous.end;
+}
+template<class Leg>
+void AppendCopiedSchedule(Leg& copy,const Leg& previous){
+    const auto start=ScheduleMinutes(copy.start),end=ScheduleMinutes(copy.end);
+    copy.start.clear();
+    copy.end.clear();
+    SetFollowingStart(copy,previous);
+    const auto anchor=ScheduleMinutes(copy.start);
+    if(anchor && start && end && *start!=*end)
+        copy.end=ScheduleTime(*anchor+(*end-*start+1440)%1440);
+}
+template<class Leg>
+bool MoveScheduledLeg(std::vector<Leg>& legs,std::size_t from,std::size_t to){
+    if(from>=legs.size() || to>=legs.size() || from==to)return false;
+    auto updated=legs;
+    std::swap(updated[from],updated[to]);
+    const auto anchor=ScheduleMinutes(legs.front().start);
+    if(!anchor)return false;
+    int cursor=*anchor;
+    for(auto& leg:updated){
+        const auto start=ScheduleMinutes(leg.start),end=ScheduleMinutes(leg.end);
+        if(!start || !end || *start==*end || cursor>=1440)return false;
+        int duration=*end-*start;
+        if(duration<0)duration+=1440;
+        leg.start=ScheduleTime(cursor);
+        cursor+=duration;
+        leg.end=ScheduleTime(cursor);
+    }
+    legs.swap(updated);
+    return true;
+}
 enum class WindowIssue { None, Date, Start, End, Equal, Expired, TooLate };
 inline WindowIssue CheckLegWindow(const std::string& date,const std::string& start,const std::string& end,
                                   std::time_t now=std::time(nullptr)){

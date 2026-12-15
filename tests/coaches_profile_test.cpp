@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <fstream>
+#include <filesystem>
 #include <iterator>
 #include <vector>
 #include <array>
@@ -35,6 +36,9 @@ int main(int argc,char** argv){
         std::fprintf(stderr,"Coaches resolution failed: %s\n",reason.c_str());return 1;
     }
     std::printf("Coaches checked: fill=%x, init=%x, append=%x, commit=%x\n",code.fill,code.planner_init,code.append,code.commit);
+    ExecutableVersion version{};
+    if(ReadExecutableVersion(std::filesystem::path(argv[1]).c_str(),version) &&
+       code.departure_offset!=(version.patch==4 && version.build==2?0xecu:0xe8u))return 11;
     coach_probe::Run(image,code);
     const auto saved=code;
     image[saved.append]^=1;

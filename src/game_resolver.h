@@ -45,6 +45,7 @@ struct CoachesCode {
     std::uint32_t fill=0,clear=0,generate=0,planner_init=0,prepare=0,commit=0;
     std::uint32_t append=0,validate=0,factory=0,schedule=0,remove_events=0;
     std::uint32_t free_numbers=0,free_targets=0,clear_vector=0,stop_name=0;
+    std::uint32_t departure_offset=0;
 };
 bool ResolveCoachesCode(const unsigned char* image,std::size_t size,GameKind game,
                        CoachesCode& out,std::string& reason);

@@ -55,6 +55,7 @@ struct State {
     enum class Section { Home, Plan, Drafts, Library };
     Section section=Section::Home;
     std::vector<Convoy> library;
+    bool move_schedule_failed=false;
     int active=-1, replace_leg=-1, filter_game=0, library_mode=0;
     bool library_loaded=false, save_failed=false, alternate=false;
     std::string suggested_city, delete_id;
@@ -367,7 +368,10 @@ inline void UseRouteForConvoy(const custom_jobs::JobRequest& request,bool americ
     const bool replacing=state.picking_route && state.replace_leg>=0 &&
                          state.replace_leg<static_cast<int>(plan.jobs.size());
     if(!replacing && plan.jobs.size()>=6) {state.logistic_error=Status::ActiveJobLimit;return;}
-    if(!replacing) plan.jobs.emplace_back();
+    if(!replacing){
+        plan.jobs.emplace_back();
+        if(plan.jobs.size()>1)SetFollowingStart(plan.jobs.back(),plan.jobs[plan.jobs.size()-2]);
+    }
     auto& leg=replacing ? plan.jobs[state.replace_leg] : plan.jobs.back();
     if(leg.job.origin!=request.origin || leg.job.american!=american)leg.pickup={};
     leg.id=ConvoyUuid();
@@ -656,9 +660,9 @@ inline void DrawCurrentJob(float scale,bool russian) {
     }
     ImGui::PopStyleVar();
     if(!ready && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)){
-        const char* hint=tr("Accept a Freight Market or Cargo Market job first.","Сначала возьмите заказ на рынке грузоперевозок или на бирже грузов.");
+        const char* hint=tr("Accept a job first.","Сначала возьмите заказ.");
         if(current->status==CurrentStatus::Unsupported)
-            hint=tr("Sharing is available for Freight Market and Cargo Market jobs.","Обмен доступен для заказов с рынка грузоперевозок и биржи грузов.");
+            hint=tr("This type of job cannot be shared.","Этим типом заказа нельзя поделиться.");
         else if(current->status==CurrentStatus::Incomplete)
             hint=tr("The game did not provide the depot or cargo IDs.","Игра не передала идентификаторы баз или груза.");
         ImGui::SetTooltip("%s",hint);
@@ -948,7 +952,9 @@ inline void DrawPlanner(const custom_jobs::View& view,float scale,bool russian) 
                         auto copy=leg;
                         copy.id=ConvoyUuid();
                         if(state.active<0)BeginPlan();
-                        state.library[state.active].jobs.push_back(std::move(copy));
+                        auto& legs=state.library[state.active].jobs;
+                        if(!legs.empty())AppendCopiedSchedule(copy,legs.back());
+                        legs.push_back(std::move(copy));
                         choose(Section::Plan);
                         PersistPlans();
                         ImGui::PopID();ImGui::PopID();
@@ -1090,8 +1096,17 @@ inline void DrawPlanner(const custom_jobs::View& view,float scale,bool russian) 
         ImGui::PushID(leg.id.c_str());
         ImGui::Spacing();
         bool duplicate=false,remove=false;
+        int move_to=-1;
         LogisticCard("timetable-leg",scale,[&]{
         ImGui::TextColored(ConvoyColor(ConvoyTone::Title),tr("Leg %d","Рейс №%d"),i+1);
+        ImGui::SameLine();
+        ImGui::BeginDisabled(i==0);
+        if(ImGui::ArrowButton("move-up",ImGuiDir_Up))move_to=i-1;
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        ImGui::BeginDisabled(i+1==static_cast<int>(plan.jobs.size()));
+        if(ImGui::ArrowButton("move-down",ImGuiDir_Down))move_to=i+1;
+        ImGui::EndDisabled();
         draw_leg(leg);
         ImGui::TextDisabled("%s",tr("Pickup point","Точка сбора"));
         const auto parked=convoy_point::truck.Snapshot();
@@ -1112,6 +1127,10 @@ inline void DrawPlanner(const custom_jobs::View& view,float scale,bool russian) 
         TravelButton(leg,view,russian,0);
         ImGui::TextUnformatted(tr("Access · HH:MM MSK","Доступ · ЧЧ:ММ МСК"));
         // Keep the labels and inputs on shared baselines regardless of font scale.
+        if(i>0 && leg.start.empty()){
+            SetFollowingStart(leg,plan.jobs[i-1]);
+            if(!leg.start.empty())dirty=true;
+        }
         if(ImGui::BeginTable("leg-time",5,ImGuiTableFlags_SizingFixedFit)){
             const char* hours=tr("Hours","Часы");
             const char* minutes=tr("Minutes","Минуты");
@@ -1189,12 +1208,16 @@ inline void DrawPlanner(const custom_jobs::View& view,float scale,bool russian) 
         if(ImGui::Checkbox(tr("Favorite","В избранное"),&leg.favorite)) dirty=true;
         });
         ImGui::PopID();
+        if(move_to>=0){
+            state.move_schedule_failed=!MoveScheduledLeg(plan.jobs,i,move_to);
+            dirty|=!state.move_schedule_failed;
+            break;
+        }
         if(duplicate){
             auto copy=leg;
             copy.id=ConvoyUuid();
             copy.number=0;
-            copy.start.clear();
-            copy.end.clear();
+            AppendCopiedSchedule(copy,plan.jobs.back());
             plan.jobs.push_back(std::move(copy));
             dirty=true;
             break;
@@ -1205,7 +1228,13 @@ inline void DrawPlanner(const custom_jobs::View& view,float scale,bool russian) 
             break;
         }
     }
-    if(dirty) PersistPlans();
+    if(dirty){
+        state.move_schedule_failed=false;
+        PersistPlans();
+    }
+    if(state.move_schedule_failed)
+        ImGui::TextWrapped("%s",tr("Set valid times for all legs. All legs must start on the convoy date.",
+                                    "Укажите время каждого рейса. Все рейсы должны начинаться в дату конвоя."));
     if(plan.jobs.size()<6) {
         if(LogisticButton(tr("Add next leg","Добавить следующий рейс"),scale)) pick(-1);
         ImGui::SameLine();
@@ -1230,7 +1259,7 @@ inline void DrawPlanner(const custom_jobs::View& view,float scale,bool russian) 
     ImGui::SameLine();
     if(ActionButton(plan.revision?tr("Save changes","Сохранить изменения"):tr("Publish convoy","Опубликовать конвой"),
                     scale,0,reason.empty() && !dirty)) {
-        std::stable_sort(plan.jobs.begin(),plan.jobs.end(),[](const auto& a,const auto& b){return a.start<b.start;});
+
         StartLogistic(PublishSchedule(plan),State::Action::PublishConvoy);
     }
     if(!reason.empty())controls::Hint(reason.c_str());

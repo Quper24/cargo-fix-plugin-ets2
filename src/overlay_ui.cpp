@@ -493,12 +493,13 @@ void DrawMenu(int preview_page = -1) {
 #ifdef CARGO_CONTROL_CUSTOM_JOBS
     auto drawBadge=[&](const std::string& pixels){
                 static std::string cached;
-                if(pixels.size()!=64*64*4)return;
+                const unsigned size=pixels.size()==256*256*4?256:64;
+                if(pixels.size()!=size*size*4)return;
                 if(!vtc_badge||cached!=pixels){
                     vtc_badge.Reset();
-                    D3D11_TEXTURE2D_DESC desc{};desc.Width=desc.Height=64;desc.MipLevels=desc.ArraySize=1;
+                    D3D11_TEXTURE2D_DESC desc{};desc.Width=desc.Height=size;desc.MipLevels=desc.ArraySize=1;
                     desc.Format=DXGI_FORMAT_R8G8B8A8_UNORM;desc.SampleDesc.Count=1;desc.Usage=D3D11_USAGE_IMMUTABLE;desc.BindFlags=D3D11_BIND_SHADER_RESOURCE;
-                    D3D11_SUBRESOURCE_DATA data{pixels.data(),256,0};ComPtr<ID3D11Texture2D> texture;
+                    D3D11_SUBRESOURCE_DATA data{pixels.data(),size*4,0};ComPtr<ID3D11Texture2D> texture;
                     if(FAILED(device->CreateTexture2D(&desc,&data,&texture))||FAILED(device->CreateShaderResourceView(texture.Get(),nullptr,&vtc_badge)))return;
                     cached=pixels;
                 }
@@ -511,7 +512,7 @@ void DrawMenu(int preview_page = -1) {
             const auto& list=logistic?ui.managed_companies:ui.companies;
             const auto& id=logistic?ui.managed_company:ui.company_id;
             const auto company=std::find_if(list.begin(),list.end(),[&](const auto& c){return c.id==id;});
-            if(company!=list.end() && ui.badge_key==id+":"+std::to_string(company->logo_version) && ui.badge_pixels.size()==64*64*4){
+            if(company!=list.end() && ui.badge_key==id+":"+std::to_string(company->logo_version) && !ui.badge_pixels.empty()){
                 drawBadge(ui.badge_pixels);titleX=142;
             }
             if(logistic && ui.section==shared_jobs::ui::State::Section::Plan && !ui.managing_convoys)heading=Tr("Timetable","Расписание");

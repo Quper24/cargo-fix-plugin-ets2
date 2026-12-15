@@ -279,6 +279,17 @@ int wmain(int argc,wchar_t** argv) {
         Check(CheckLegWindow("01.01.2026","01:00","03:00",now)==WindowIssue::Expired);
         Check(CheckLegWindow("15.01.2026","23:00","00:00",now)==WindowIssue::TooLate);
         Check(CheckLegWindow("14.01.2026","23:00","00:00",now)==WindowIssue::None);
+        std::vector<ConvoyJob> reordered(3);
+        reordered[0].id="a";reordered[0].start="18:00";reordered[0].end="19:00";
+        reordered[1].id="b";reordered[1].start="19:30";reordered[1].end="21:00";
+        SetFollowingStart(reordered[2],reordered[1]);
+        Check(reordered[2].start=="21:00" && reordered[2].end.empty());
+        Check(!MoveScheduledLeg(reordered,0,1) && reordered[0].id=="a");
+        reordered[2].id="c";reordered[2].end="22:00";
+        Check(MoveScheduledLeg(reordered,0,1));
+        Check(reordered[0].id=="b" && reordered[0].start=="18:00" && reordered[0].end=="19:30");
+        Check(reordered[1].id=="a" && reordered[1].start=="19:30" && reordered[1].end=="20:30");
+        Check(reordered[2].id=="c" && reordered[2].start=="20:30" && reordered[2].end=="21:30");
         const auto overnight=LegWindow("31.12.2026","23:30","01:00");
         Check(overnight && overnight->second=="2027-01-01T01:00");
         MoscowDateTime date;
