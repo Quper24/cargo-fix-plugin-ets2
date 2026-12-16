@@ -17,25 +17,39 @@ struct Point {
 class Tracker {
     std::mutex lock;
     Point pending;
-    bool stopped=false;
+    std::optional<float> speed;
     std::optional<Point> parked;
+    bool paused=true;
+    bool moving=false;
 public:
+    enum class State { Paused, Missing, Moving, Parked };
+    void SetPaused(bool value){
+        std::lock_guard<std::mutex> guard(lock);
+        paused=value;
+    }
     void Frame(bool reset){
         std::lock_guard<std::mutex> guard(lock);
-        if(reset || !stopped || !pending.Valid())parked.reset();
-        else parked=pending;
+        if(reset || (!paused && (!speed || std::abs(*speed)>=0.05f || !pending.Valid())))parked.reset();
+        else if(speed && std::abs(*speed)<0.05f && pending.Valid())parked=pending;
+        if(reset || !paused || speed)moving=!reset && speed && std::abs(*speed)>=0.05f;
         pending={};
-        stopped=false;
+        speed.reset();
     }
     void Position(Point value){
         std::lock_guard<std::mutex> guard(lock);
         pending=value;
         if(!pending.Valid())parked.reset();
     }
-    void Speed(float speed){
+    void Speed(std::optional<float> value){
         std::lock_guard<std::mutex> guard(lock);
-        stopped=std::abs(speed)<0.05f;
-        if(!stopped)parked.reset();
+        speed=value && std::isfinite(*value)?value:std::nullopt;
+        if(!speed || std::abs(*speed)>=0.05f)parked.reset();
+    }
+    State Status(){
+        std::lock_guard<std::mutex> guard(lock);
+        if(speed?std::abs(*speed)>=0.05f:moving)return State::Moving;
+        if(parked)return State::Parked;
+        return paused?State::Paused:State::Missing;
     }
     std::optional<Point> Snapshot(){
         std::lock_guard<std::mutex> guard(lock);

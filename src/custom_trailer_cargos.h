@@ -2,6 +2,7 @@
 #include "custom_job_catalog.h"
 #include <cmath>
 #include <string_view>
+#include <unordered_set>
 
 namespace custom_jobs {
 enum class TrailerCargoStatus { Unsupported, NoTrailer, Ready, Failed };
@@ -15,8 +16,12 @@ struct TrailerCargos {
 inline std::vector<std::string> AvailableCargos(const Catalog& catalog,const Company* company,bool owned,const TrailerCargos& filter,bool all_cargos=false){
     std::vector<std::string> result;
     if(owned){for(const auto& cargo:catalog.cargos)if(filter.Allows(cargo.id))result.push_back(cargo.id);}
-    else if(all_cargos){for(const auto& cargo:catalog.cargos)result.push_back(cargo.id);}
-    else if(company)result=company->outgoing;
+    else if(all_cargos){for(const auto& cargo:catalog.cargos)if(!cargo.freight_trailer_unavailable)result.push_back(cargo.id);}
+    else if(company){
+        const std::unordered_set<std::string_view> outgoing(company->outgoing.begin(),company->outgoing.end());
+        for(const auto& cargo:catalog.cargos)
+            if(!cargo.freight_trailer_unavailable && outgoing.count(cargo.id))result.push_back(cargo.id);
+    }
     return result;
 }
 

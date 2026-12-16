@@ -75,6 +75,9 @@ struct State {
 inline State state;
 
 inline std::string confirm_point;
+#ifdef CARGO_CONTROL_DIRECT_PICKUP
+inline bool reset_rest_on_pickup=true;
+#endif
 inline void TravelButton(const ConvoyJob& leg,const custom_jobs::View& view,bool russian,double until,bool show_unavailable=false){
 #ifdef CARGO_CONTROL_DIRECT_PICKUP
     if(!show_unavailable && (!leg.pickup.Valid() || leg.job.american!=view.american))return;
@@ -84,7 +87,15 @@ inline void TravelButton(const ConvoyJob& leg,const custom_jobs::View& view,bool
     else if(!leg.pickup.Valid())unavailable=tr("The logistician has not saved a pickup point.","Логист не сохранил точку сбора.");
     else if(leg.job.american!=view.american)unavailable=tr("This job is for the other game.","Этот заказ для другой игры.");
     else if(!direct_pickup::supported)unavailable=tr("Unsupported game build","Перемещение недоступно в этой версии игры.");
-    else if(!convoy_point::truck.Snapshot())unavailable=tr("Stop the truck first.","Сначала остановите тягач.");
+    else {
+        using TruckState=convoy_point::Tracker::State;
+        switch(convoy_point::truck.Status()){
+        case TruckState::Paused:unavailable=tr("Resume the game briefly to read truck position and speed.","Снимите игру с паузы, чтобы плагин получил положение и скорость тягача.");break;
+        case TruckState::Missing:unavailable=tr("Waiting for truck telemetry.","Ожидаем данные о положении и скорости тягача.");break;
+        case TruckState::Moving:unavailable=tr("Stop the truck first.","Сначала остановите тягач.");break;
+        case TruckState::Parked:break;
+        }
+    }
     const bool ready=!unavailable;
     static convoy_point::Point target;
     static std::uint64_t session=0;
@@ -94,6 +105,8 @@ inline void TravelButton(const ConvoyJob& leg,const custom_jobs::View& view,bool
         target=leg.pickup;
         session=view.session;
     }
+    ImGui::SameLine();
+    ImGui::Checkbox(tr("Reset fatigue and break timer","Сбросить усталость и таймер перерыва"),&reset_rest_on_pickup);
     ImGui::EndDisabled();
     if(unavailable)ImGui::TextWrapped("%s",unavailable);
     if(confirm_point.empty() || confirm_point!=leg.id)return;
@@ -101,7 +114,8 @@ inline void TravelButton(const ConvoyJob& leg,const custom_jobs::View& view,bool
     ImGui::TextWrapped("%s",tr("Move your truck to the saved point? Check the map and parking space first.",
         "Переместить тягач в сохранённую точку? Убедитесь, что сборка карты совпадает и место свободно."));
     if(ImGui::Button(tr("Confirm move","Подтвердить перемещение"))){
-        direct_pickup::confirmed=direct_pickup::Request{target,session,direct_pickup::Clock::now()+std::chrono::seconds(1),until};
+        direct_pickup::confirmed=direct_pickup::Request{
+            target,session,direct_pickup::Clock::now()+std::chrono::seconds(1),until,reset_rest_on_pickup};
         confirm_point.clear();
     }
     ImGui::SameLine();
@@ -110,6 +124,9 @@ inline void TravelButton(const ConvoyJob& leg,const custom_jobs::View& view,bool
 }
 inline void CancelConfirmation() {
     confirm_point.clear();
+#ifdef CARGO_CONTROL_DIRECT_PICKUP
+    reset_rest_on_pickup=true;
+#endif
     if(state.action==State::Action::Import) state.action=State::Action::None;
     state.rechecked=false;
     state.next_convoy_refresh=0;
@@ -1170,7 +1187,8 @@ inline void DrawPlanner(const custom_jobs::View& view,float scale,bool russian) 
         const auto allowed=[&](const std::string& cargo) {
             custom_jobs::JobRequest req{view.session,custom_jobs::Market::Freight,leg.job.origin,cargo,leg.job.destination};
             req.all_cargos=leg.job.all_cargos;
-            return custom_jobs::ValidSelection(view.catalog,req);
+            // Publishing a leg also supports drivers with a suitable owned trailer.
+            return custom_jobs::ValidSelection(view.catalog,req,false);
         };
         if(view.scanned && (view.american!=leg.job.american || !allowed(leg.job.cargo) ||
            (!leg.alternate.empty() && !allowed(leg.alternate)))) {
@@ -1599,9 +1617,12 @@ inline void DrawImport(const custom_jobs::View& view,float scale,bool russian,
 
     const bool freight_ready=custom_jobs::ValidSelection(view.catalog,freight);
     const bool owned_ready=view.owned_trailer_attached && view.trailer_cargos.Allows(job.cargo);
+    const auto freight_reason=cargo->freight_trailer_unavailable?
+        tr("No Freight Market trailer fits this cargo.","На рынке грузоперевозок нет подходящего прицепа для этого груза."):
+        tr("The local depots cannot send or receive this cargo on the Freight Market.",
+           "На рынке грузоперевозок эти базы не могут отправить или принять этот груз.");
     if(!freight_ready)
-        ImGui::TextWrapped("%s",tr("The local depots cannot send or receive this cargo on the Freight Market.",
-                                   "На рынке грузоперевозок эти базы не могут отправить или принять этот груз."));
+        ImGui::TextWrapped("%s",freight_reason);
     if(freight_ready && state.replace)
         ImGui::TextWrapped("%s",tr("Adding to the Freight Market requires replacing one offer at the origin.",
                                    "Для добавления на рынок грузоперевозок потребуется заменить одно предложение на базе отправления."));
@@ -1619,7 +1640,7 @@ inline void DrawImport(const custom_jobs::View& view,float scale,bool russian,
         if(window_reason)controls::Hint(window_reason);
         else if(waiting)controls::Hint(tr("Contacting service…","Запрос к сервису…"));
         else if(!available){
-            if(market==Market::Freight)controls::Hint(tr("The local depots cannot send or receive this cargo on the Freight Market.","На рынке грузоперевозок эти базы не могут отправить или принять этот груз."));
+            if(market==Market::Freight)controls::Hint(freight_reason);
             else if(!view.owned_trailer_attached)controls::Hint(tr("Attach your own trailer to add this job to its cargo market.","Подцепите свой прицеп, чтобы добавить заказ на биржу грузов."));
             else if(view.trailer_cargos.status!=custom_jobs::TrailerCargoStatus::Ready)controls::Hint(tr("Trailer compatibility has not been determined.","Не удалось определить совместимость груза с прицепом."));
             else controls::Hint(tr("This cargo does not fit the attached trailer.","Этот груз не подходит для подключённого прицепа."));

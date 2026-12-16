@@ -341,10 +341,8 @@ bool InitializeProfile()
     }
 #ifdef CARGO_CONTROL_CUSTOM_JOBS
 #ifdef CARGO_CONTROL_DIRECT_PICKUP
-    const auto& pickup=g_game==GameKind::ATS?direct_pickup::ats:direct_pickup::ets;
-    direct_pickup::active=&pickup;
-    direct_pickup::supported=(g_game==GameKind::ETS2 || g_game==GameKind::ATS) && nt->OptionalHeader.SizeOfImage==pickup.image &&
-        direct_pickup::ReferenceBuild(exe.c_str(),pickup) && direct_pickup::Layout(g_module_base,pickup);
+    direct_pickup::active=direct_pickup::ResolveProfile(exe.c_str(),g_module_base,nt->OptionalHeader.SizeOfImage,g_game==GameKind::ATS);
+    direct_pickup::supported=direct_pickup::active!=nullptr;
     Log(direct_pickup::supported?"Native pickup: reference build verified.":"Native pickup disabled: unsupported build.");
 #endif
     g_creation_code={};
@@ -609,23 +607,33 @@ void OnFrameStart(const scs_event_t, const void* info, const scs_context_t)
         else if(pos && direct_pickup::Arrived(*pos,verifying->target)){
             native_notice("Native pickup: position and heading verified.",L"Truck moved. Check clearance before driving.",L"Тягач перемещён. Перед выездом проверьте место вокруг прицепа.");
             verifying.reset();
-        }else if(direct_pickup::Clock::now()>verifying->expires){
-            native_notice("Native pickup: position not confirmed.",L"Check truck position.",L"Проверьте позицию и направление тягача.");
-            verifying.reset();
+        }else if(running){
+            if(verifying->expires==direct_pickup::Clock::time_point::max())
+                verifying->expires=direct_pickup::Clock::now()+std::chrono::seconds(8);
+            else if(direct_pickup::Clock::now()>verifying->expires){
+                native_notice("Native pickup: position not confirmed.",L"Check truck position.",L"Проверьте позицию и направление тягача.");
+                verifying.reset();
+            }
         }
     }
     if(auto r=direct_pickup::Take()){
         DWORD pid=0;
         GetWindowThreadProcessId(GetForegroundWindow(),&pid);
-        if((r->until && std::time(nullptr)>=r->until) || !ready || !running || session_changed || verifying || pid!=GetCurrentProcessId() ||
+        if((r->until && std::time(nullptr)>=r->until) || !ready || session_changed || verifying || pid!=GetCurrentProcessId() ||
            r->session!=custom_jobs::Snapshot()->session || direct_pickup::Clock::now()>r->expires ||
            !convoy_point::truck.Snapshot() || custom_jobs::ScanBusy() || OwnedRefreshBusy() || freight::Busy()){
-            native_notice("Native pickup: request discarded.",L"Stop the truck and unpause.",L"Остановитесь и снимите игру с паузы.");
+            native_notice("Native pickup: request discarded.",L"Pickup cancelled. Check that the truck is stopped and try again.",L"Перемещение отменено. Убедитесь, что тягач стоит, и попробуйте снова.");
         }else{
             Log("Native pickup: requesting placement with occupancy check.");
-            if(direct_pickup::Move(g_module_base,r->target)){
+            const auto moved=direct_pickup::Move(g_module_base,economy,r->target,r->reset_rest);
+            if(moved.moved){
+                Log(moved.engine_stopped?"Native pickup: engine stopped.":"Native pickup: engine shutdown unavailable.");
+                if(r->reset_rest){
+                    Log(moved.fatigue_reset?"Native pickup: driver fatigue reset.":"Native pickup: fatigue reset unavailable.");
+                    Log(moved.mandatory_break_reset?"Native pickup: mandatory break reset.":"Native pickup: mandatory break reset unavailable.");
+                }
                 Log("Native pickup: waiting for telemetry.");
-                r->expires=direct_pickup::Clock::now()+std::chrono::seconds(8);
+                r->expires=direct_pickup::Clock::time_point::max();
                 verifying=*r;
             }else native_notice("Native pickup: placement rejected.",L"Move cancelled. The pickup may be occupied.",L"Перемещение отменено. Возможно, на базе недостаточно места.");
             return;
@@ -746,7 +754,10 @@ void OnTruckPlacement(const scs_string_t,scs_u32_t,const scs_value_t* value,scs_
     convoy_point::truck.Position({p.position.x,p.position.y,p.position.z,p.orientation.heading});
 }
 void OnTruckSpeed(const scs_string_t,scs_u32_t,const scs_value_t* value,scs_context_t){
-    convoy_point::truck.Speed(value && value->type==SCS_VALUE_TYPE_float?value->value_float.value:1.f);
+    convoy_point::truck.Speed(value && value->type==SCS_VALUE_TYPE_float?std::optional<float>(value->value_float.value):std::nullopt);
+}
+void OnTruckTelemetryState(const scs_event_t event,const void*,const scs_context_t){
+    convoy_point::truck.SetPaused(event==SCS_TELEMETRY_EVENT_paused);
 }
 void OnTrailerConnected(const scs_string_t,const scs_u32_t,const scs_value_t* const value,const scs_context_t){
     if (custom_jobs::SetTrailerConnected(value && value->type==SCS_VALUE_TYPE_bool && value->value_bool.value)
@@ -773,7 +784,12 @@ SCSAPI_RESULT scs_telemetry_init(const scs_u32_t version, const scs_telemetry_in
 #ifdef CARGO_CONTROL_CUSTOM_JOBS
     if(events(SCS_TELEMETRY_EVENT_configuration,OnJobConfiguration,nullptr)!=SCS_RESULT_ok)
         Log("Job configuration telemetry unavailable; active freight cannot be shared.");
+    convoy_point::truck.SetPaused(true);
     convoy_point::truck.Frame(true);
+    const auto paused_event=events(SCS_TELEMETRY_EVENT_paused,OnTruckTelemetryState,nullptr);
+    const auto started_event=events(SCS_TELEMETRY_EVENT_started,OnTruckTelemetryState,nullptr);
+    if(paused_event!=SCS_RESULT_ok || started_event!=SCS_RESULT_ok)
+        Log("Pause telemetry unavailable for convoy pickup.");
     const auto flags=SCS_TELEMETRY_CHANNEL_FLAG_each_frame|SCS_TELEMETRY_CHANNEL_FLAG_no_value;
     if(!p->register_for_channel ||
        p->register_for_channel("truck.world.placement",SCS_U32_NIL,SCS_VALUE_TYPE_dplacement,flags,OnTruckPlacement,nullptr)!=SCS_RESULT_ok ||

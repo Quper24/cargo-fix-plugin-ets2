@@ -17,7 +17,7 @@ struct JobRequest {
 enum class CreateStatus {
     Created, AlreadyPresent, Unsupported, NotReady, Cancelled, InvalidSelection,
     TrailerRequired, CargoUnavailable, DestinationUnavailable, NoSlot, ReplaceRequired,
-    InvalidGameData, AllocationFailed, GenerationFailed, SchedulingFailed, RouteDataUnavailable
+    InvalidGameData, AllocationFailed, GenerationFailed, SchedulingFailed, RouteDataUnavailable, FreightTrailerUnavailable
 };
 struct CreateResult {
     CreateStatus status=CreateStatus::Cancelled;
@@ -112,15 +112,16 @@ inline bool PrepareDirectRoute(const Reader& read,std::uintptr_t company,std::ui
     approximate=true;
     return true;
 }
-inline bool ValidSelection(const Catalog& catalog,const JobRequest& request) {
+inline bool ValidSelection(const Catalog& catalog,const JobRequest& request,bool check_freight_trailer=true) {
     if(request.origin.empty() || request.origin==request.destination || request.origin.size()>512 || request.destination.size()>512 || request.cargo.size()>512 ||
        (request.market!=Market::Freight && request.market!=Market::OwnedTrailer))return false;
     const Company *from=nullptr,*to=nullptr;
     for(const auto& company:catalog.companies){if(company.id==request.origin)from=&company;if(company.id==request.destination)to=&company;}
-    const bool known_cargo=request.market==Market::OwnedTrailer || request.all_cargos?
-        std::any_of(catalog.cargos.begin(),catalog.cargos.end(),[&](const auto& cargo){return cargo.id==request.cargo;}):
-        from && std::find(from->outgoing.begin(),from->outgoing.end(),request.cargo)!=from->outgoing.end();
-    return from && to && known_cargo && (request.market==Market::OwnedTrailer || request.all_cargos || Accepts(*to,request.cargo));
+    const auto cargo=std::find_if(catalog.cargos.begin(),catalog.cargos.end(),[&](const auto& item){return item.id==request.cargo;});
+    if(!from || !to || cargo==catalog.cargos.end())return false;
+    if(request.market==Market::OwnedTrailer)return true;
+    return (!check_freight_trailer || !cargo->freight_trailer_unavailable) && (request.all_cargos ||
+        (std::find(from->outgoing.begin(),from->outgoing.end(),request.cargo)!=from->outgoing.end() && Accepts(*to,request.cargo)));
 }
 class RequestQueue {
 public:

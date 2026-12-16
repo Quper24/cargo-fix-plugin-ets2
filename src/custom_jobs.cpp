@@ -257,7 +257,7 @@ void Scan(std::uintptr_t economy) {
              ", limits="+std::to_string(skill.count)+", current_km="+
              (skill.rank<skill.count?std::to_string(skill.km[skill.rank]):"n/a")).c_str());
     }
-    scan->Begin(Memory,economy,pools,std::move(labels),skill_layout.cargo);
+    scan->Begin(Memory,economy,pools,std::move(labels),skill_layout.cargo,creation_supported);
     Publish(std::make_shared<View>(*next));
     if(log)log(("Session catalog scan started in frame batches: companies="+std::to_string(scan->Total())+".").c_str());
 }
@@ -289,6 +289,11 @@ void TickScan(std::uintptr_t economy){
             ", cargos=" + std::to_string(next->catalog.cargos.size()) +
             ", skipped=" + std::to_string(next->catalog.skipped) + ". " + next->error;
         log(message.c_str());
+        if(next->scanned && next->creation_supported){
+            const auto excluded=std::count_if(next->catalog.cargos.begin(),next->catalog.cargos.end(),
+                [](const Cargo& cargo){return cargo.freight_trailer_unavailable;});
+            log(("Cargo without a Freight Market trailer: "+std::to_string(excluded)+".").c_str());
+        }
         if(next->catalog.excluded_road_trip)log(("Excluded Road Trip-only depots: "+std::to_string(next->catalog.excluded_road_trip)+".").c_str());
         if (next->names_supported) log(("Session display names: unresolved occurrences="+std::to_string(next->catalog.label_fallbacks)+".").c_str());
     }
@@ -370,6 +375,7 @@ std::string CreationMessage(CreateResult result,bool ru){
     case CreateStatus::InvalidSelection:return tr("The selected source, cargo or destination is no longer available. Read the session again.","Выбранная база, груз или получатель больше недоступны. Заново считайте сессию.");
     case CreateStatus::TrailerRequired:return tr("Select an owned trailer before creating its cargo offer.","Перед созданием груза выберите свой прицеп.");
     case CreateStatus::CargoUnavailable:return tr("This cargo is not compatible with the selected owned trailer or its limits.","Этот груз не подходит выбранному собственному прицепу или его ограничениям.");
+    case CreateStatus::FreightTrailerUnavailable:return tr("No Freight Market trailer fits this cargo.","На рынке грузоперевозок нет подходящего прицепа для этого груза.");
     case CreateStatus::RouteDataUnavailable:return tr("Could not read road distance data for these companies. See game.log.txt.","Не удалось прочитать данные расстояния между этими базами. Подробности в game.log.txt.");
     case CreateStatus::DestinationUnavailable:return tr("The game rejected this destination for the cargo, route or trailer.","Игра не допускает этого получателя для выбранного груза, маршрута или прицепа.");
     case CreateStatus::NoSlot:return tr("This company has no available native job slots. Open its market or choose another company.","У этой базы нет доступных штатных слотов заказов. Откройте её рынок или выберите другую базу.");

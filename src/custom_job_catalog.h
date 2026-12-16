@@ -17,7 +17,11 @@ struct CargoSkills {
     unsigned adr=0;
     bool fragile=false, valuable=false;
 };
-struct Cargo { std::string id, name, bodies; CargoSkills requirements{}; };
+struct Cargo {
+    std::string id, name, bodies;
+    CargoSkills requirements{};
+    bool freight_trailer_unavailable=false;
+};
 struct Company { std::string id, city, name; std::vector<std::string> outgoing, incoming; std::string city_name, region, region_name, country_code; std::size_t slot=0; };
 inline std::string CountryCodeFromRegion(const std::string& region) {
     static const std::map<std::string, const char*> codes{
@@ -53,6 +57,31 @@ struct Catalog {
 template<class T> bool Read(const Reader& reader, std::uintptr_t address, T& value) {
     value = {};
     return address && address <= UINTPTR_MAX - sizeof(T) && reader(address, &value, sizeof(T));
+}
+// The native Freight Market candidate builder uses these 16-byte cargo rows,
+// each with a trailer definition pointer at +8. Only reject conclusive results.
+inline bool FreightTrailerUnavailable(const Reader& read,std::uintptr_t cargo){
+    if(!cargo || cargo>UINTPTR_MAX-0xe8)return false;
+    std::uint64_t count=0;
+    if(!Read(read,cargo+0xe0,count) || count>1024)return false;
+    if(!count)return true;
+    std::uintptr_t rows=0;
+    float unit_volume=0,unit_mass=0;
+    if(!Read(read,cargo+0xd8,rows) || !rows || rows>UINTPTR_MAX-count*16 ||
+       !Read(read,cargo+0x98,unit_volume) || !Read(read,cargo+0x9c,unit_mass) ||
+       !std::isfinite(unit_volume) || !std::isfinite(unit_mass))return false;
+    if(unit_volume<=0.f)unit_volume=1.f;
+    if(unit_mass<=0.f)unit_mass=1.f;
+    for(std::uint64_t i=0;i<count;++i){
+        std::uintptr_t trailer=0;
+        float limit=0,body_mass=0,chassis=0,volume=0;
+        if(!Read(read,rows+i*16+8,trailer) || !trailer || trailer>UINTPTR_MAX-0x44 ||
+           !Read(read,trailer+0x30,limit) || !Read(read,trailer+0x34,body_mass) ||
+           !Read(read,trailer+0x38,chassis) || !Read(read,trailer+0x40,volume) ||
+           !std::isfinite(limit) || !std::isfinite(body_mass) || !std::isfinite(chassis) || !std::isfinite(volume))return false;
+        if(volume>=unit_volume && limit-(chassis+body_mass)>=unit_mass)return false;
+    }
+    return true;
 }
 // Read the active skill definition, including overrides from the loaded mod stack.
 // An absent rank in the game's table has no distance cap. Never infer stock limits.
@@ -181,8 +210,8 @@ inline bool PointerList(const Reader& reader, std::uintptr_t object, unsigned da
 // Definitions and cargo identities are shared by many city instances of a base.
 class CatalogScan {
 public:
-    bool Begin(Reader reader,std::uintptr_t economy,std::uintptr_t pools,LabelReader labels={},bool read_requirements=false){
-        *this=CatalogScan{};read_requirements_=read_requirements;reader_=std::move(reader);labels_=std::move(labels);pools_=pools;
+    bool Begin(Reader reader,std::uintptr_t economy,std::uintptr_t pools,LabelReader labels={},bool read_requirements=false,bool read_freight_trailers=false){
+        *this=CatalogScan{};read_requirements_=read_requirements;read_freight_trailers_=read_freight_trailers;reader_=std::move(reader);labels_=std::move(labels);pools_=pools;
         if(!pools||pools>UINTPTR_MAX-2048*8||!PointerList(reader_,economy,0x28,1000000,companies_)||companies_.empty()){
             Fail("Company list is unavailable.");return false;
         }
@@ -245,6 +274,7 @@ public:
                 Cargo cargo;std::vector<std::string> parts;
                 if(UnitName(reader_,pools_,pointer,parts)&&parts.size()==2&&parts[0]=="cargo"){
                     if(read_requirements_) cargo.requirements=ReadRequirements(reader_,pointer);
+                    if(read_freight_trailers_)cargo.freight_trailer_unavailable=FreightTrailerUnavailable(reader_,pointer);
                     cargo.id=Join(parts);cargo.name=labels_?labels_(LabelKind::Cargo,pointer):std::string{};
                     if(pointer<=UINTPTR_MAX-0xb8){
                         std::uintptr_t types=0;std::uint64_t count=0;
@@ -287,6 +317,7 @@ public:
 private:
     struct Context {bool valid=true;std::vector<std::string> outgoing,incoming;};
     bool read_requirements_=false;
+    bool read_freight_trailers_=false;
     Reader reader_;LabelReader labels_;std::uintptr_t pools_=0,context_=0;
     std::vector<std::uintptr_t> companies_,pointers_;
     std::set<std::uintptr_t> seen_;std::set<std::string> list_ids_;

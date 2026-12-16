@@ -70,6 +70,41 @@ int main(){
     Check(AvailableCargos(catalog,&catalog.companies[0],true,trailer).empty());
     Check(AvailableCargos(catalog,&catalog.companies[0],false,trailer,true).size()==2);
     Check(AvailableCargos(catalog,nullptr,false,trailer,true).size()==2);
+    {
+        Catalog filtered=catalog;
+        filtered.cargos[0].freight_trailer_unavailable=true;
+        Check(AvailableCargos(filtered,&filtered.companies[0],false,trailer).empty());
+        Check(AvailableCargos(filtered,nullptr,false,trailer,true)==std::vector<std::string>{"cargo.mod_tank"});
+        auto freight=request;
+        freight.market=Market::Freight;
+        Check(!ValidSelection(filtered,freight));
+        Check(ValidSelection(filtered,freight,false));
+        freight.all_cargos=true;
+        Check(!ValidSelection(filtered,freight));
+        Check(ValidSelection(filtered,request));
+        TrailerCargos own{TrailerCargoStatus::Ready,{"cargo.salt"}};
+        Check(AvailableCargos(filtered,&filtered.companies[0],true,own)==std::vector<std::string>{"cargo.salt"});
+    }
+    {
+        List native;
+        const std::uintptr_t cargo=0x800, rows=0x900, trailer_def=0x980;
+        Check(FreightTrailerUnavailable(native.read,cargo));
+        native.Put<std::uint64_t>(cargo+0xe0,1);
+        native.Put(cargo+0xd8,rows);
+        Check(!FreightTrailerUnavailable(native.read,cargo)); // An unreadable trailer is inconclusive.
+        native.Put(rows+8,trailer_def);
+        native.Put(cargo+0x98,4.f);
+        native.Put(cargo+0x9c,3000.f);
+        native.Put(trailer_def+0x30,20000.f);
+        native.Put(trailer_def+0x34,2000.f);
+        native.Put(trailer_def+0x38,10000.f);
+        native.Put(trailer_def+0x40,3.f);
+        Check(FreightTrailerUnavailable(native.read,cargo));
+        native.Put(trailer_def+0x40,4.f);
+        Check(!FreightTrailerUnavailable(native.read,cargo));
+        native.Put(trailer_def+0x30,14999.f);
+        Check(FreightTrailerUnavailable(native.read,cargo));
+    }
     Check(AvailableCargos(catalog,&catalog.companies[0],true,trailer,true).empty()); // No trailer still means no compatible cargo.
     trailer.status=TrailerCargoStatus::Ready;
     trailer.cargos={"cargo.salt","cargo.mod_tank"};

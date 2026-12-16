@@ -37,6 +37,7 @@ struct Selection {
     bool physical=false,scheduled=false;
     bool delivery_time_x4=false;
     bool all_cargos=false;
+    bool freight_cargo_candidate=false,freight_destination_candidate=false;
     DirectRouteRow direct_route;
 };
 thread_local Selection* selected=nullptr;
@@ -61,10 +62,6 @@ bool Writable(std::uintptr_t address,std::size_t length){
     return true;
 }
 template<class T> void Put(std::uintptr_t address,const T& value){std::memcpy(reinterpret_cast<void*>(address),&value,sizeof(value));}
-void FilterCargo(Vector* values){
-    if(!values || !ValidOfferVector(*values)){if(values)values->count=0;return;}
-    values->count=KeepCandidate(values->data,values->count,selected->cargo);
-}
 bool SetBorrowedCandidate(Vector* values,std::uintptr_t candidate){
     if(!values || !candidate || !Writable(reinterpret_cast<std::uintptr_t>(values),sizeof(Vector)) || !ValidOfferVector(*values))return false;
     values->count=0;
@@ -87,10 +84,14 @@ std::uint64_t __fastcall OwnedBridge(std::uintptr_t company,Vector* values,std::
 void __fastcall BaseBridge(std::uintptr_t company,Vector* values,std::uintptr_t context,float limit,std::uintptr_t economy){
     Callback guard;
     if(selected && selected->market==Market::Freight && selected->all_cargos && selected->origin==company){
-        SetBorrowedCandidate(values,selected->cargo);return;
+        selected->freight_cargo_candidate=SetBorrowedCandidate(values,selected->cargo);return;
     }
     original_base(company,values,context,limit,economy);
-    if(selected && selected->market==Market::Freight && selected->origin==company)FilterCargo(values);
+    if(selected && selected->market==Market::Freight && selected->origin==company && values){
+        // The native generator relies on trailer candidates for the selected cargo.
+        values->count=ValidOfferVector(*values)?KeepCandidate(values->data,values->count,selected->cargo):0;
+        selected->freight_cargo_candidate=values->count!=0;
+    }
 }
 std::uint64_t FilterDestinations(Vector* values,std::uint64_t cutoff,std::uintptr_t destination){
     if(!values || !ValidOfferVector(*values)){if(values)values->count=0;return 0;}
@@ -100,10 +101,16 @@ std::uint64_t __fastcall DestinationBridge(std::uintptr_t company,Vector* values
                                           std::uintptr_t cargo,const std::uint64_t* filter,float limit,std::uintptr_t trailer){
     Callback guard;
     if(selected && (selected->market==Market::OwnedTrailer || selected->all_cargos) && selected->origin==company && selected->cargo==cargo){
-        return SetBorrowedCandidate(values,reinterpret_cast<std::uintptr_t>(&selected->direct_route))?UINT64_MAX:0;
+        const bool available=SetBorrowedCandidate(values,reinterpret_cast<std::uintptr_t>(&selected->direct_route));
+        if(selected->market==Market::Freight)selected->freight_destination_candidate=available;
+        return available?UINT64_MAX:0;
     }
     const auto result=original_destinations(company,values,unused,context,cargo,filter,limit,manual_market?0:trailer);
-    if(selected && selected->origin==company && selected->cargo==cargo)return FilterDestinations(values,result,selected->destination);
+    if(selected && selected->origin==company && selected->cargo==cargo){
+        const auto filtered=FilterDestinations(values,result,selected->destination);
+        if(selected->market==Market::Freight)selected->freight_destination_candidate=filtered!=0;
+        return filtered;
+    }
     return result;
 }
 void __fastcall ScheduleBridge(std::uintptr_t scheduler,std::uintptr_t economy,std::uint32_t time,std::uintptr_t company,std::uint32_t slot){
@@ -312,7 +319,24 @@ CreateStatus Freight(std::uintptr_t economy,Selection& selection,const std::stri
     {SelectionScope scope(selection);
         reinterpret_cast<void(__fastcall*)(std::uintptr_t,std::uintptr_t,std::uint32_t,std::uint64_t,bool)>(module+code.base_slot)(selection.origin,economy,now,selection.slot,false);
     }
-    if(!selection.scheduled || !Matches(created.value,selection.cargo,target,now))return CreateStatus::GenerationFailed;
+    if(!selection.scheduled || !Matches(created.value,selection.cargo,target,now)){
+        if(logger){
+            OfferIdentity identity;
+            const bool readable=ReadOfferIdentity(created.value,identity);
+            std::uint32_t expiry=0,units=0;
+            const bool valid_expiry=Get(created.value+0x48,expiry) && expiry>now;
+            Get(created.value+0xcc,units);
+            const auto message="Freight generation failed: slot="+std::to_string(selection.slot)+
+                ", cargo_candidate="+std::to_string(selection.freight_cargo_candidate)+
+                ", destination_candidate="+std::to_string(selection.freight_destination_candidate)+
+                ", scheduled="+std::to_string(selection.scheduled)+", identity="+std::to_string(readable)+
+                ", cargo_match="+std::to_string(readable && identity.cargo==selection.cargo)+
+                ", destination_match="+std::to_string(readable && identity.destination==target)+
+                ", valid_expiry="+std::to_string(valid_expiry)+", units="+std::to_string(units)+".";
+            logger(message.c_str());
+        }
+        return CreateStatus::GenerationFailed;
+    }
     Put(created.value+0x48,deadline);Put(created.value+0x60,deadline);
     if(!Events(scheduler,selection.origin,selection.slot,current))return CreateStatus::InvalidGameData;
     // Register a replacement expiry first. On allocation failure old events survive.
@@ -387,6 +411,8 @@ CreateResult Execute(std::uintptr_t economy,std::uintptr_t pools,const JobReques
     selection.delivery_time_x4=request.delivery_time_x4;
     selection.all_cargos=request.all_cargos;
     if(!LiveSelection(economy,pools,request,selection,target))return result(CreateStatus::InvalidSelection);
+    if(request.market==Market::Freight && FreightTrailerUnavailable(Memory,selection.cargo))
+        return result(CreateStatus::FreightTrailerUnavailable);
     if(logger)logger(("Targeted native request: source="+request.origin+", cargo="+request.cargo+", destination="+request.destination+
         ", market="+std::to_string(static_cast<int>(request.market))+", all_cargos="+std::to_string(request.all_cargos)+".").c_str());
     std::uint32_t now=0;

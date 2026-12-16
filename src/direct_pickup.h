@@ -28,7 +28,7 @@ inline bool Arrived(Point p,Point target){
 }
 #ifdef CARGO_CONTROL_DIRECT_PICKUP
 using Clock=std::chrono::steady_clock;
-struct Request { Point target; std::uint64_t session; Clock::time_point expires; double until=0; };
+struct Request { Point target; std::uint64_t session; Clock::time_point expires; double until=0; bool reset_rest=true; };
 inline std::atomic<bool> supported{false};
 inline std::optional<Request> confirmed; // render thread, consumed after closing the menu
 inline std::mutex lock;

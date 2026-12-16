@@ -23,8 +23,9 @@ int wmain(int argc,wchar_t** argv){
     Check(!Arrived({1,2,3,.99},{1,2,3,.5}));
     Check(!Arrived({1,2,3,.5},{1,2,7,.5}));
     Check(argc==3);
-    const auto& profile=std::wstring(argv[2])==L"ats"?ats:ets;
-    Check(ReferenceBuild(argv[1],profile));
+    const std::wstring reference=argv[2];
+    Check(reference==L"ats" || reference==L"ets" || reference==L"ets_16242");
+    const auto& profile=reference==L"ats"?ats:reference==L"ets_16242"?ets_16242:ets;
     // Read only: no code from the reference executable is executed.
     std::ifstream input(argv[1],std::ios::binary);
     IMAGE_DOS_HEADER dos{};
@@ -43,7 +44,31 @@ int wmain(int argc,wchar_t** argv){
         Check(input.read(image.data()+section.VirtualAddress,section.SizeOfRawData));
     }
     auto address=reinterpret_cast<std::uintptr_t>(image.data());
-    Check(Layout(address,profile));
+    Check(ResolveProfile(argv[1],address,image.size(),reference==L"ats")==&profile);
+    Check(!ResolveProfile(argv[1],address,image.size(),reference!=L"ats"));
+    Check(EngineLayout(address,profile));
+    Check(FatigueLayout(address,profile));
+    Check(MandatoryBreakLayout(address,profile));
+    image[profile.stop_call+1]^=1;
+    Check(!EngineLayout(address,profile));
+    image[profile.stop_call+1]^=1;
+    image[profile.fatigue_write+11]^=1;
+    Check(!FatigueLayout(address,profile));
+    image[profile.break_reset+5]^=1;
+    Check(!MandatoryBreakLayout(address,profile));
+    auto* player=static_cast<std::uint32_t*>(VirtualAlloc(nullptr,4096,MEM_COMMIT|MEM_RESERVE,PAGE_READWRITE));
+    Check(player);
+    player[19]=123;player[20]=600;player[21]=456;
+    player[22]=280;player[23]=12;player[24]=789;
+    Check(ResetFatigue(reinterpret_cast<std::uintptr_t>(player)));
+    Check(player[19]==123 && player[20]==0 && player[21]==456);
+    Check(ResetMandatoryBreak(reinterpret_cast<std::uintptr_t>(player)));
+    Check(player[21]==456 && player[22]==0 && player[23]==0 && player[24]==789);
+    DWORD previous=0;
+    Check(VirtualProtect(player,4096,PAGE_READONLY,&previous));
+    Check(!ResetFatigue(reinterpret_cast<std::uintptr_t>(player)));
+    Check(!ResetMandatoryBreak(reinterpret_cast<std::uintptr_t>(player)));
+    Check(VirtualFree(player,0,MEM_RELEASE));
     for(auto offset:{0x212,0x735,0x81a}){
         image[profile.move+offset]^=1;
         Check(!Layout(address,profile));
@@ -51,5 +76,5 @@ int wmain(int argc,wchar_t** argv){
     }
     image[profile.move]^=1;
     Check(!Layout(address,profile));
-    puts("Native pickup: reference, layout, mismatch rejection, coordinates and heading passed.");
+    puts("Native pickup: placement, engine shutdown, fatigue and mandatory break checks passed.");
 }

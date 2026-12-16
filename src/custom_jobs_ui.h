@@ -353,7 +353,7 @@ inline void DrawCatalog(float scale, bool russian, const std::function<void()>& 
         tr("Extended delivery time is unavailable for this game code.","Увеличение срока доставки недоступно для этого кода игры."));
     ImGui::EndDisabled();
     if(market==1)ImGui::TextWrapped("%s",tr("Accept the created offer from the cargo market for your trailer.","Готовое предложение примите на бирже грузов для своего прицепа."));
-    else if(all_cargos)ImGui::TextWrapped("%s",tr("Any cargo, any origin or destination company. One offer may be replaced automatically.","Любой груз, любая база отправления и приёма. Одно предложение может быть заменено автоматически."));
+    else if(all_cargos)ImGui::TextWrapped("%s",tr("Only cargo with a Freight Market trailer is shown.","В списке только грузы с подходящим прицепом рынка грузоперевозок."));
     else ImGui::TextWrapped("%s",tr("Accept the created job from its market. One freight offer may be replaced automatically.","Готовый заказ примите на соответствующем рынке. Одно предложение грузоперевозок может быть заменено автоматически."));
     JobRequest request{state->session,market==1?Market::OwnedTrailer:Market::Freight,origin_id,cargo_id,resolved_destination,true};
     request.delivery_time_x4=state->delivery_time_supported&&delivery_time_x4;

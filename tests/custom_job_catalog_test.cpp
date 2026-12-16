@@ -114,14 +114,23 @@ int main() {
         Check(labels.at("cargo.car_balt2")=="Автомобили — Автовоз для лёгких грузовиков");
         Check(labels.at("cargo.test")=="Без кузова");
         convoy_point::Tracker tracker;
+        using TruckState=convoy_point::Tracker::State;
         convoy_point::Point location{-100.25,4,38.125,0.25};
         Check(location.Valid());
+        Check(tracker.Status()==TruckState::Paused);
+        tracker.SetPaused(false);
         tracker.Position(location);tracker.Speed(1);tracker.Frame(false);
-        Check(!tracker.Snapshot());
+        Check(!tracker.Snapshot() && tracker.Status()==TruckState::Moving);
         tracker.Position(location);tracker.Speed(0);tracker.Frame(false);
         Check(tracker.Snapshot() && *tracker.Snapshot()==location);
+        Check(tracker.Status()==TruckState::Parked);
+        tracker.SetPaused(true);tracker.Frame(false);
+        Check(tracker.Snapshot() && tracker.Status()==TruckState::Parked);
         tracker.Frame(true);
         Check(!tracker.Snapshot());
+        tracker.SetPaused(false);
+        tracker.Position(location);tracker.Speed(std::nullopt);tracker.Frame(false);
+        Check(!tracker.Snapshot() && tracker.Status()==TruckState::Missing);
         World data;
         {
             const auto economy=data.Alloc(2000),definitions=data.Alloc(32),runtime=data.Alloc(24);

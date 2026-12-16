@@ -1,0 +1,2 @@
+a0f5e733cf1f0274f480bb6bffd24c90e2ca7a3fa4a03ec4244c4781247628f8  CargoControl-2.5.21.zip
+dec34a628e4ea1f065675c86429bdfb7dad3b11b98d22aa1a08d3e512b680cd9  CargoControl.dll

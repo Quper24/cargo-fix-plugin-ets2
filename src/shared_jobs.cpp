@@ -5,6 +5,7 @@
 #include <bcrypt.h>
 #include <shellapi.h>
 #include <wincred.h>
+#include <wincodec.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Data.Json.h>
 #include <atomic>
@@ -102,7 +103,8 @@ Response RequestOnce(const Endpoint& site, const wchar_t* verb, const std::wstri
     if(!session.value || !WinHttpSetTimeouts(session.value,1500,2000,2000,2500)) return {};
     Handle connection(WinHttpConnect(session.value,site.host.c_str(),site.port,0));
     if(!connection.value) return {};
-    Handle request(WinHttpOpenRequest(connection.value,verb,(L"/api/v1/" + route).c_str(),
+    const auto path=!route.empty() && route.front()==L'/'?route:L"/api/v1/"+route;
+    Handle request(WinHttpOpenRequest(connection.value,verb,path.c_str(),
         nullptr,WINHTTP_NO_REFERER,WINHTTP_DEFAULT_ACCEPT_TYPES,site.secure ? WINHTTP_FLAG_SECURE : 0));
     DWORD disabled = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
     if(!request.value || !WinHttpSetOption(request.value,WINHTTP_OPTION_DISABLE_FEATURE,&disabled,sizeof(disabled))) return {};
@@ -550,7 +552,29 @@ bool LoadBadge(const Company& company){
         const std::wstring id(company.id.begin(),company.id.end());
         auto r=Request(site,L"GET",L"vtcs/"+id+L"/logo?size=256",{},{},256*256*4);
         Result result(Status::Ok);
-        if(r.status==200 && (r.json.size()==64*64*4 || r.json.size()==256*256*4))result.code=std::move(r.json);
+        if(r.status!=200)return result;
+        if(r.json.size()==256*256*4){result.code=std::move(r.json);return result;}
+        if(r.json.size()!=64*64*4)return result;
+        result.code=std::move(r.json);
+        // Older servers ignore size=256 but serve the stored PNG on the site.
+        auto original=Request(site,L"GET",L"/logos/"+id,{},{},1024*1024);
+        if(original.status!=200 || original.json.compare(0,8,"\x89PNG\r\n\x1a\n",8)!=0)return result;
+        winrt::com_ptr<IWICImagingFactory> factory;
+        winrt::com_ptr<IWICStream> stream;
+        winrt::com_ptr<IWICBitmapDecoder> decoder;
+        winrt::com_ptr<IWICBitmapFrameDecode> frame;
+        UINT width=0,height=0;
+        if(FAILED(CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(factory.put()))) ||
+           FAILED(factory->CreateStream(stream.put())) ||
+           FAILED(stream->InitializeFromMemory(reinterpret_cast<BYTE*>(original.json.data()),static_cast<DWORD>(original.json.size()))) ||
+           FAILED(factory->CreateDecoderFromStream(stream.get(),nullptr,WICDecodeMetadataCacheOnDemand,decoder.put())) ||
+           FAILED(decoder->GetFrame(0,frame.put())) || FAILED(frame->GetSize(&width,&height)) || width!=256 || height!=256)return result;
+        winrt::com_ptr<IWICFormatConverter> converter;
+        std::string pixels(256*256*4,'\0');
+        if(SUCCEEDED(factory->CreateFormatConverter(converter.put())) &&
+           SUCCEEDED(converter->Initialize(frame.get(),GUID_WICPixelFormat32bppRGBA,WICBitmapDitherTypeNone,nullptr,0,WICBitmapPaletteTypeCustom)) &&
+           SUCCEEDED(converter->CopyPixels(nullptr,256*4,static_cast<UINT>(pixels.size()),reinterpret_cast<BYTE*>(pixels.data()))))
+            result.code=std::move(pixels);
         return result;
     });
 }
