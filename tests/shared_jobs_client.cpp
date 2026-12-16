@@ -151,6 +151,14 @@ int wmain(int argc, wchar_t** argv) {
         return ok ? 0 : 1;
     }
     shared_jobs::SetMenuVisible(true);
+    if(action==L"companies"){
+        if(!shared_jobs::ListCompanies())return 2;
+        const auto result=WaitForResult();
+        shared_jobs::Shutdown();
+        if(!result || result->status!=shared_jobs::Status::Ok)return 1;
+        std::cout << result->companies.size() << " companies\n";
+        return 0;
+    }
     if(action==L"pickup"){
         using namespace shared_jobs;
         const auto dir=std::filesystem::path(argv[1])/L"pickup-test";

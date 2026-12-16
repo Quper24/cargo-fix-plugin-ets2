@@ -20,4 +20,4 @@ Language=auto
 ; Shared freight orders work with these defaults even without this section.
 [SharedJobs]
 Enabled=1
-Server=https://logistic.qupersimulator.ru
+Server=https://logistic.qupersimulator.com

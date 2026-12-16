@@ -42,8 +42,13 @@ struct Response {
     bool sent = false;
     bool via_ip = false;
 };
-constexpr wchar_t public_host[]=L"logistic.qupersimulator.ru";
+constexpr wchar_t public_host[]=L"logistic.qupersimulator.com";
+constexpr wchar_t legacy_host[]=L"logistic.qupersimulator.ru";
 constexpr wchar_t backup_host[]=L"193.148.59.17";
+bool HasIpFallback(const Endpoint& site) {
+    return site.secure && site.port==443 &&
+        (_wcsicmp(site.host.c_str(),public_host)==0 || _wcsicmp(site.host.c_str(),legacy_host)==0);
+}
 // Requests run on one worker at a time. Reset the preference on plugin reload.
 bool prefer_ip=false;
 struct Apartment {
@@ -130,10 +135,10 @@ Response RequestOnce(const Endpoint& site, const wchar_t* verb, const std::wstri
 
 Response Request(const Endpoint& site,const wchar_t* verb,const std::wstring& route,
                  const std::wstring& headers={},std::string body={},std::size_t max_response=8192) {
-    if(!site.secure || site.port!=443 || _wcsicmp(site.host.c_str(),public_host)!=0)
+    if(!HasIpFallback(site))
         return RequestOnce(site,verb,route,headers,body,max_response);
     auto attempt=[&](bool ip) {
-        const Endpoint address{ip ? backup_host : public_host,443,true};
+        const Endpoint address=ip ? Endpoint{backup_host,443,true} : site;
         auto response=RequestOnce(address,verb,route,headers,body,max_response);
         response.via_ip=ip;
         return response;
@@ -384,7 +389,8 @@ void Initialize(const std::filesystem::path& directory) {
     credentials = directory/L"CargoControl-installation.ini";
     enabled_in_settings = GetPrivateProfileIntW(L"SharedJobs",L"Enabled",1,settings.c_str())!=0;
     wchar_t url[512]{};
-    const auto length = GetPrivateProfileStringW(L"SharedJobs",L"Server",L"https://logistic.qupersimulator.ru",url,512,settings.c_str());
+    const auto default_url=std::wstring(L"https://")+public_host;
+    const auto length = GetPrivateProfileStringW(L"SharedJobs",L"Server",default_url.c_str(),url,512,settings.c_str());
     endpoint = length<511 ? ParseEndpoint(url) : std::nullopt;
 }
 
@@ -417,8 +423,7 @@ UpdateNotice ReadUpdate(const Endpoint& site,const std::filesystem::path& file){
         if(!update_open.load())return {};
         std::string body;
         auto response=RequestOnce(site,L"GET",L"version",{},body,8192);
-        if(!response.status && update_open.load() && site.secure && site.port==443 &&
-            !_wcsicmp(site.host.c_str(),public_host))
+        if(!response.status && update_open.load() && HasIpFallback(site))
             response=RequestOnce({backup_host,443,true},L"GET",L"version",{},body,8192);
         if(response.status!=200)return {};
         json=std::move(response.json);
