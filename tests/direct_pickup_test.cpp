@@ -24,8 +24,14 @@ int wmain(int argc,wchar_t** argv){
     Check(!Arrived({1,2,3,.5},{1,2,7,.5}));
     Check(argc==3);
     const std::wstring reference=argv[2];
-    Check(reference==L"ats" || reference==L"ets" || reference==L"ets_16242");
-    const auto& profile=reference==L"ats"?ats:reference==L"ets_16242"?ets_16242:ets;
+    const Profile* expected=nullptr;
+    if(reference==L"ats")expected=&ats;
+    if(reference==L"ats_16232")expected=&ats_16232;
+    if(reference==L"ets")expected=&ets;
+    if(reference==L"ets_16242")expected=&ets_16242;
+    Check(expected);
+    const auto& profile=*expected;
+    const bool american=expected==&ats || expected==&ats_16232;
     // Read only: no code from the reference executable is executed.
     std::ifstream input(argv[1],std::ios::binary);
     IMAGE_DOS_HEADER dos{};
@@ -44,8 +50,8 @@ int wmain(int argc,wchar_t** argv){
         Check(input.read(image.data()+section.VirtualAddress,section.SizeOfRawData));
     }
     auto address=reinterpret_cast<std::uintptr_t>(image.data());
-    Check(ResolveProfile(argv[1],address,image.size(),reference==L"ats")==&profile);
-    Check(!ResolveProfile(argv[1],address,image.size(),reference!=L"ats"));
+    Check(ResolveProfile(argv[1],address,image.size(),american)==&profile);
+    Check(!ResolveProfile(argv[1],address,image.size(),!american));
     Check(EngineLayout(address,profile));
     Check(FatigueLayout(address,profile));
     Check(MandatoryBreakLayout(address,profile));
