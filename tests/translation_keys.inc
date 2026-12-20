@@ -470,3 +470,6 @@
 "No Freight Market trailer fits this cargo.",
 "Only cargo with a Freight Market trailer is shown.",
 "Reset fatigue and break timer",
+"Date",
+"Route",
+"This history entry has no saved route identifiers.",

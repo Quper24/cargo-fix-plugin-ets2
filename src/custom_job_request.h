@@ -159,6 +159,10 @@ inline std::uint64_t KeepCandidate(std::uintptr_t* data,std::uint64_t count,std:
     for(std::uint64_t n=0;n<count;++n)if(data[n]==wanted){data[0]=wanted;return 1;}
     return 0;
 }
+// Inverse of the game's (random * row_count) >> 32 selection.
+inline std::uint32_t FreightTrailerDraw(std::uint32_t index,std::uint32_t count) {
+    return static_cast<std::uint32_t>(((std::uint64_t{2}*index+1)<<31)/count);
+}
 inline bool KeepDestination(const Reader& read,std::uintptr_t* rows,std::uint64_t& count,
                             std::uint64_t cutoff,std::uintptr_t wanted) {
     for(std::uint64_t n=0;n<count;++n){

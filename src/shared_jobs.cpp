@@ -959,17 +959,69 @@ static JsonArray ReadOrders(){
     const std::string json{std::istreambuf_iterator<char>(input),{}};
     return JsonArray::Parse(winrt::to_hstring(json));
 }
-std::vector<std::string> OrderHistory(){
+static HistoryOrder ReadHistoryOrder(const IJsonValue& value){
+    HistoryOrder row;
+    if(value.ValueType()==JsonValueType::String){
+        const auto text=winrt::to_string(value.GetString());
+        constexpr std::string_view separator=" · ";
+        std::string_view remaining=text;
+        for(auto* field:{&row.date,&row.game,&row.route}){
+            const auto end=remaining.find(separator);
+            if(end==std::string_view::npos){row.route=text;return row;}
+            field->assign(remaining.substr(0,end));
+            remaining.remove_prefix(end+separator.size());
+        }
+        const auto split=remaining.rfind(separator);
+        if(split!=std::string_view::npos && remaining.substr(remaining.size()-3)==" km"){
+            auto distance=remaining.substr(split+separator.size());
+            if(distance.size()>3){
+                distance.remove_suffix(3);
+                const bool approximate=distance.front()=='~';
+                if(approximate)distance.remove_prefix(1);
+                int km=0;
+                const auto parsed=std::from_chars(distance.data(),distance.data()+distance.size(),km);
+                if(parsed.ec==std::errc{} && parsed.ptr==distance.data()+distance.size() && km>0 && km<=65535){
+                    row.km=approximate?-km:km;
+                    remaining=remaining.substr(0,split);
+                }
+            }
+        }
+        row.cargo=remaining;
+        return row;
+    }
+    const auto item=value.GetObject();
+    const auto job=Decode(item.GetNamedObject(L"job"));
+    if(!job)return row;
+    const auto market=item.GetNamedString(L"market");
+    if(market!=L"freight" && market!=L"owned")return row;
+    row.date=winrt::to_string(item.GetNamedString(L"date"));
+    row.game=job->american?"ATS":"ETS2";
+    row.route=winrt::to_string(item.GetNamedString(L"route"));
+    row.cargo=winrt::to_string(item.GetNamedString(L"cargo_label"));
+    const auto km=item.GetNamedNumber(L"km",0);
+    if(std::abs(km)<=65535)row.km=static_cast<int>(km);
+    const auto type=market==L"owned"?custom_jobs::Market::OwnedTrailer:custom_jobs::Market::Freight;
+    row.request=custom_jobs::JobRequest{0,type,job->origin,job->cargo,job->destination,
+        type==custom_jobs::Market::Freight,job->delivery_time_x4,job->all_cargos};
+    return row;
+}
+std::vector<HistoryOrder> OrderHistory(){
     std::lock_guard<std::mutex> guard(history_lock);
-    std::vector<std::string> rows;
+    std::vector<HistoryOrder> rows;
+    if(settings.empty())return rows;
     try{
         JsonApartment runtime;
         auto list=ReadOrders();
-        for(unsigned i=0;i<list.Size()&&i<50;++i)rows.push_back(winrt::to_string(list.GetStringAt(i)));
+        for(unsigned i=0;i<list.Size()&&i<50;++i){
+            try{
+                auto row=ReadHistoryOrder(list.GetAt(i));
+                if(!row.route.empty())rows.push_back(std::move(row));
+            }catch(...){}
+        }
     }catch(...){}
     return rows;
 }
-void RecordOrder(const std::string& route,const std::string& cargo,bool american,int km){
+void RecordOrder(const custom_jobs::JobRequest& request,const std::string& route,const std::string& cargo,bool american,int km){
     std::lock_guard<std::mutex> guard(history_lock);
     try{
         if(settings.empty())return;
@@ -977,9 +1029,14 @@ void RecordOrder(const std::string& route,const std::string& cargo,bool american
         auto list=ReadOrders();
         std::time_t now=std::time(nullptr);std::tm local{};localtime_s(&local,&now);
         char date[32]{};std::strftime(date,sizeof date,"%d.%m.%Y %H:%M",&local);
-        auto text=std::string(date)+(american?" · ATS":" · ETS2")+" · "+route+" · "+cargo;
-        if(km)text+=(km<0?" · ~":" · ")+std::to_string(std::abs(km))+" km";
-        list.InsertAt(0,JsonValue::CreateStringValue(winrt::to_hstring(text)));
+        JsonObject row;
+        row.SetNamedValue(L"date",JsonValue::CreateStringValue(winrt::to_hstring(date)));
+        row.SetNamedValue(L"route",JsonValue::CreateStringValue(winrt::to_hstring(route)));
+        row.SetNamedValue(L"cargo_label",JsonValue::CreateStringValue(winrt::to_hstring(cargo)));
+        row.SetNamedValue(L"km",JsonValue::CreateNumberValue(km));
+        row.SetNamedValue(L"market",JsonValue::CreateStringValue(request.market==custom_jobs::Market::OwnedTrailer?L"owned":L"freight"));
+        row.SetNamedValue(L"job",Encode({american,request.origin,request.destination,request.cargo,request.all_cargos,request.delivery_time_x4}));
+        list.InsertAt(0,row);
         while(list.Size()>50)list.RemoveAtEnd();
         const auto path=settings.parent_path()/L"CargoControlHistory.json";
         const auto tmp=path.wstring()+L".tmp";

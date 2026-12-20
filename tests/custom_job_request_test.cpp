@@ -54,6 +54,16 @@ int main(){
         route.companies[1].incoming={"cargo.salt"};
         route.companies[2].incoming={"cargo.mod_tank"};
         route.companies[1].region=route.companies[2].region="poland";
+        source.region="germany";
+        Check(RouteCargos(route,nullptr,false,trailer,false,"","","")==source.outgoing);
+        Check(RouteCargos(route,nullptr,false,trailer,false,"","","",{},"x","germany")==source.outgoing);
+        Check(RouteCargos(route,nullptr,false,trailer,false,"","","",{},"y","poland").empty());
+        Check(RouteCargos(route,nullptr,false,trailer,false,"y","poland",route.companies[2].id,{},"x","germany")==
+              std::vector<std::string>{"cargo.mod_tank"});
+        Check(RouteCargos(route,nullptr,false,trailer,false,"","poland","",{},"x","germany")==source.outgoing);
+        route.cargos[1].freight_trailer_unavailable=true;
+        Check(RouteCargos(route,nullptr,false,trailer,false,"","","")==std::vector<std::string>{"cargo.salt"});
+        route.cargos[1].freight_trailer_unavailable=false;
         Check(RouteCargos(route,&source,false,trailer,false,"y","poland","")==source.outgoing);
         Check(RouteCargos(route,&source,false,trailer,false,"y","poland","",
             [&](const Company& base){return base.id==route.companies[2].id;})==std::vector<std::string>{"cargo.mod_tank"});
@@ -135,6 +145,32 @@ int main(){
     Check(ChooseFreightSlot(offers,3,"d.z",100,false).status==CreateStatus::ReplaceRequired);
     Check(ChooseFreightSlot(offers,3,"d.z",100,true).status==CreateStatus::Created);
     Check(ChooseFreightSlot({},3,"d.z",100,true).status==CreateStatus::NoSlot);
+    for(std::uint32_t count=1;count<=1024;count*=2)
+        for(std::uint32_t index=0;index<count;++index)
+            Check((std::uint64_t{FreightTrailerDraw(index,count)}*count>>32)==index);
+    for(std::uint32_t index=0;index<7;++index)
+        Check((std::uint64_t{FreightTrailerDraw(index,7)}*7>>32)==index);
+    {
+        List native;
+        constexpr std::uintptr_t cargo=0x800,rows=0x900,first=0xa00,second=0xb00,country=0xc00,limits=0xf00;
+        native.Put<std::uint64_t>(cargo+0xe0,2);native.Put(cargo+0xd8,rows);
+        native.Put(rows+8,first);native.Put(rows+24,second);
+        native.Put(cargo+0x98,70.f);native.Put(cargo+0x9c,21300.f);
+        for(auto trailer:{first,second}){
+            native.Put(trailer+0x30,50000.f);native.Put(trailer+0x34,0.f);
+            native.Put(trailer+0x38,9500.f);native.Put<unsigned>(trailer+0x3c,3);
+            native.Put(trailer+0x40,72.f);
+        }
+        native.Put(first+0x40,60.f);
+        Check(FreightTrailerChoices(native.read,cargo)==std::vector<std::uint32_t>{1});
+        native.Put(first+0x40,72.f);native.Put<unsigned>(first+0x3c,2);
+        native.Put(country+0x298,limits);native.Put<std::uint64_t>(country+0x2a0,4);
+        native.Put(limits+8,36000.f);native.Put(limits+12,40000.f);
+        Check(FreightTrailerChoices(native.read,cargo,country,country,7500.f)==std::vector<std::uint32_t>{1});
+        Check(FreightTrailerChoices(native.read,cargo,country,country,10000.f)->empty());
+        native.Put(second+0x30,30000.f);
+        Check(FreightTrailerChoices(native.read,cargo,country,country,7500.f)->empty());
+    }
     std::uintptr_t candidates[]={11,22,33};Check(KeepCandidate(candidates,3,22)==1 && candidates[0]==22);
     Check(KeepCandidate(candidates,3,44)==0);
     using namespace custom_jobs::creation;

@@ -7,6 +7,7 @@
 #include <imgui.h>
 #include <array>
 #include <set>
+#include <tuple>
 
 namespace custom_jobs {
 // UI owns strings only; native pointers never cross the render/game boundary.
@@ -17,8 +18,64 @@ inline void DrawCatalog(float scale, bool russian, const std::function<void()>& 
     ImGui::SetWindowFontScale(scale*.5f);
     if(history.history_open){
         if(ImGui::Button(tr("Back to creation","К созданию заказа"),{0,40*scale}))history.history_open=false;
+        if(!state->scanned && state->supported){
+            ImGui::SameLine();
+            if(ImGui::Button(tr("Read loaded session","Считать загруженную сессию"),{0,40*scale}))scan();
+        }
         ImGui::TextDisabled(tr("Saved locally: %d / 50","Сохранено на этом ПК: %d из 50"),int(history.history.size()));
-        for(const auto& row:history.history){ImGui::Separator();ImGui::TextWrapped("%s",row.c_str());}
+        const auto repeat=tr("Repeat","Повторить");
+        const auto flags=ImGuiTableFlags_RowBg|ImGuiTableFlags_BordersInner|ImGuiTableFlags_SizingStretchProp;
+        if(ImGui::BeginTable("##order_history",5,flags)){
+            ImGui::TableSetupColumn(tr("Date","Дата"),ImGuiTableColumnFlags_WidthFixed,112*scale);
+            ImGui::TableSetupColumn(tr("Route","Маршрут"),ImGuiTableColumnFlags_WidthStretch,2.f);
+            ImGui::TableSetupColumn(tr("Cargo","Груз"),ImGuiTableColumnFlags_WidthStretch,1.f);
+            ImGui::TableSetupColumn(tr("Distance:","Расстояние:"),ImGuiTableColumnFlags_WidthFixed,
+                std::max(70*scale,ImGui::CalcTextSize(tr("Distance:","Расстояние:")).x));
+            ImGui::TableSetupColumn("##action",ImGuiTableColumnFlags_WidthFixed,ImGui::CalcTextSize(repeat).x+2*ImGui::GetStyle().FramePadding.x);
+            ImGui::TableHeadersRow();
+            int index=0;
+            for(const auto& row:history.history){
+                ImGui::PushID(index++);
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();ImGui::TextWrapped("%s",row.date.c_str());ImGui::TextDisabled("%s",row.game.c_str());
+                ImGui::TableNextColumn();ImGui::TextWrapped("%s",row.route.c_str());
+                ImGui::TableNextColumn();ImGui::TextWrapped("%s",row.cargo.c_str());
+                ImGui::TableNextColumn();
+                if(row.km){
+                    const bool american=row.game=="ATS";
+                    ImGui::TextWrapped("%s%u %s",row.km<0?"~":"",DisplayDistanceRounded(std::abs(row.km),american),
+                        shared_jobs::ui::DistanceUnit(american,russian));
+                }
+                ImGui::TableNextColumn();
+                const char* reason=nullptr;
+                if(!row.request)reason=tr("This history entry has no saved route identifiers.","В старой записи нет данных для повтора заказа.");
+                else if(row.game!=(state->american?"ATS":"ETS2"))reason=tr("This job is for the other game.","Этот заказ для другой игры.");
+                else if(!state->creation_supported)reason=tr("Native job creation is unavailable for this game code.","Создание заказа недоступно для этого кода игры.");
+                else if(!state->scanned)reason=tr("Read loaded session","Считать загруженную сессию");
+                else if(row.request->delivery_time_x4 && !state->delivery_time_supported)
+                    reason=tr("Extended delivery time is unavailable in this build.","Эта сборка игры не поддерживает увеличение срока доставки.");
+                else if(!ValidSelection(state->catalog,*row.request))
+                    reason=tr("Job unavailable. A city, depot or cargo is missing.","Заказ недоступен. Отсутствует город, база или груз.");
+                else if(row.request->market==Market::OwnedTrailer &&
+                        (!state->owned_trailer_attached || !state->trailer_cargos.Allows(row.request->cargo)))
+                    reason=tr("This cargo does not fit the attached trailer.","Этот груз не подходит для подключённого прицепа.");
+                ImGui::BeginDisabled(reason!=nullptr);
+                if(ImGui::Button(repeat)){
+                    auto request=*row.request;
+                    request.session=state->session;
+                    if(QueueCreation(request)){
+                        history.history_open=false;
+                        create();
+                    }
+                }
+                ImGui::EndDisabled();
+                if(reason)controls::Hint(reason);
+                else if(row.request->market==Market::Freight)
+                    controls::Hint(tr("One existing offer may be replaced automatically.","Одно существующее предложение может быть заменено автоматически."));
+                ImGui::PopID();
+            }
+            ImGui::EndTable();
+        }
         return;
     }
     static std::uint64_t session = UINT64_MAX;
@@ -32,7 +89,7 @@ inline void DrawCatalog(float scale, bool russian, const std::function<void()>& 
     static char low[6]{},high[6]{};
     struct RangeCache {
         std::shared_ptr<const DepotDistances> distances;
-        std::string region;
+        std::string region,cargo;
         unsigned low=0,high=0,skill_maximum_km=0,count=0;
         bool filtered=false;
         std::unordered_map<std::string,std::pair<unsigned,unsigned>> cities;
@@ -136,6 +193,8 @@ inline void DrawCatalog(float scale, bool russian, const std::function<void()>& 
         return nullptr;
     };
     if(!find_company(origin_id))origin_id.clear();
+    const auto selected_cargo=std::find_if(catalog.cargos.begin(),catalog.cargos.end(),[&](const Cargo& cargo){return cargo.id==cargo_id;});
+    if(selected_cargo==catalog.cargos.end() || (market==1?!state->trailer_cargos.Allows(cargo_id):selected_cargo->freight_trailer_unavailable))cargo_id.clear();
     auto& planner=shared_jobs::ui::state;
     if(planner.picking_route && !planner.suggested_city.empty()) {
         origin_city=std::exchange(planner.suggested_city,{});
@@ -157,6 +216,24 @@ inline void DrawCatalog(float scale, bool russian, const std::function<void()>& 
     };
     auto receiver_allowed=[&](const Company& company){
         return company.id!=origin_id && (!filtering || bounds.Allows(kmFor(company)));
+    };
+    const auto filter_cargo=market==0 && !all_cargos?cargo_id:std::string{};
+    static std::uint64_t depot_filter_session=UINT64_MAX;
+    static std::string depot_filter_cargo;
+    static std::vector<bool> sends,accepts;
+    if(!filter_cargo.empty() && (depot_filter_session!=state->session || depot_filter_cargo!=filter_cargo || sends.size()!=catalog.companies.size())){
+        sends.clear();accepts.clear();
+        for(const auto& company:catalog.companies){
+            sends.push_back(std::find(company.outgoing.begin(),company.outgoing.end(),filter_cargo)!=company.outgoing.end());
+            accepts.push_back(Accepts(company,filter_cargo));
+        }
+        depot_filter_session=state->session;depot_filter_cargo=filter_cargo;
+    }
+    auto source_matches=[&](const Company& company){
+        return filter_cargo.empty() || sends[&company-catalog.companies.data()];
+    };
+    auto receiver_matches=[&](const Company& company){
+        return receiver_allowed(company) && (filter_cargo.empty() || accepts[&company-catalog.companies.data()]);
     };
     auto random_combo=[&](const char* id,std::string& selected,const std::vector<controls::Choice>& choices){
         ImGui::PushID(id);
@@ -181,7 +258,7 @@ inline void DrawCatalog(float scale, bool russian, const std::function<void()>& 
     };
     auto region_select=[&](const char* id,std::string& selected,bool destination){
         std::map<std::string,const Company*> regions;
-        for(const auto& company:catalog.companies)if(!destination || receiver_allowed(company)){
+        for(const auto& company:catalog.companies)if(destination?receiver_matches(company):source_matches(company)){
             const auto key=company.region.empty()?"#unknown":company.region;
             auto [entry,inserted]=regions.emplace(key,&company);
             if(!inserted && entry->second->region_name.empty() && !company.region_name.empty()) entry->second=&company;
@@ -190,7 +267,7 @@ inline void DrawCatalog(float scale, bool russian, const std::function<void()>& 
         for(const auto& [id,company]:regions)choices.push_back({id,company->region.empty()?tr("Unknown","Не определено"):
             controls::RenderableName(company->region_name,company->region)});
         std::sort(choices.begin(),choices.end(),[](const auto& a,const auto& b){return a.name<b.name;});
-        if(destination && !selected.empty() && !regions.count(selected))selected.clear();
+        if(!selected.empty() && !regions.count(selected))selected.clear();
         choices.insert(choices.begin(),{"",tr("All","Все")});
         ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted(state->american?tr("State / province","Штат / провинция"):tr("Country","Страна"));
@@ -199,10 +276,10 @@ inline void DrawCatalog(float scale, bool russian, const std::function<void()>& 
     };
     auto city_select = [&](const char* label, std::string& selected, bool destination) {
         if(destination && distances && (cache.distances!=distances || cache.region!=destination_region ||
-           cache.low!=bounds.minimum || cache.high!=bounds.maximum || cache.skill_maximum_km!=bounds.skill_maximum_km || cache.filtered!=filtering)){
-            cache={distances,destination_region,bounds.minimum,bounds.maximum,bounds.skill_maximum_km,0,filtering,{}};
+           cache.cargo!=filter_cargo || cache.low!=bounds.minimum || cache.high!=bounds.maximum || cache.skill_maximum_km!=bounds.skill_maximum_km || cache.filtered!=filtering)){
+            cache={distances,destination_region,filter_cargo,bounds.minimum,bounds.maximum,bounds.skill_maximum_km,0,filtering,{}};
             for(const auto& base:catalog.companies){
-                if(!receiver_allowed(base) || !InRegion(base,destination_region))continue;
+                if(!receiver_matches(base) || !InRegion(base,destination_region))continue;
                 ++cache.count;
                 auto& range=cache.cities[base.city];
                 const auto km=kmFor(base);
@@ -212,7 +289,7 @@ inline void DrawCatalog(float scale, bool russian, const std::function<void()>& 
         }
         std::map<std::string,const Company*> cities;
         for (const auto& company : catalog.companies)
-            if (InRegion(company,destination?destination_region:origin_region) && (!destination || receiver_allowed(company))) {
+            if (InRegion(company,destination?destination_region:origin_region) && (destination?receiver_matches(company):source_matches(company))) {
                 auto [entry,inserted]=cities.emplace(company.city,&company);
                 if(!inserted && entry->second->country_code.empty() && !company.country_code.empty()) entry->second=&company;
             }
@@ -234,7 +311,7 @@ inline void DrawCatalog(float scale, bool russian, const std::function<void()>& 
             choices.push_back({id,std::move(name)});
         }
         std::sort(choices.begin(),choices.end(),[](const auto& a,const auto& b){return a.name==b.name?a.id<b.id:a.name<b.name;});
-        if(destination && !selected.empty() && !cities.count(selected)){selected.clear();destination_id.clear();}
+        if(!selected.empty() && !cities.count(selected)){selected.clear();(destination?destination_id:origin_id).clear();}
         const bool changed=random_combo(destination?"destination":"city",selected,choices);
         ImGui::PopID();return changed;
     };
@@ -243,13 +320,13 @@ inline void DrawCatalog(float scale, bool russian, const std::function<void()>& 
         ImGui::AlignTextToFramePadding();ImGui::TextUnformatted(label);ImGui::PushID(label);
         std::vector<controls::Choice> choices;
         for(const auto& base:catalog.companies)
-            if(base.city==city && InRegion(base,region) && (!destination || receiver_allowed(base)))
+            if(base.city==city && InRegion(base,region) && (destination?receiver_matches(base):source_matches(base)))
                 choices.push_back({base.id,destination && kmFor(base)?
                     base.name+" — "+std::to_string(DisplayDistanceRounded(kmFor(base),state->american))+" "+unit:base.name});
         std::sort(choices.begin(),choices.end(),[](const auto& a,const auto& b){return a.name==b.name?a.id<b.id:a.name<b.name;});
         if(destination && !choices.empty())
             choices.push_back({"",tr("Any receiving company","Любая база назначения")});
-        if(destination && !selected.empty() && std::none_of(choices.begin(),choices.end(),
+        if(!selected.empty() && std::none_of(choices.begin(),choices.end(),
             [&](const auto& c){return c.id==selected;}))selected.clear();
         random_combo(destination?"destination":"company",selected,choices);
         ImGui::PopID();
@@ -315,13 +392,22 @@ inline void DrawCatalog(float scale, bool russian, const std::function<void()>& 
                 tr("No matching depots. Check the range.","Нет подходящих баз. Проверьте диапазон."));
         else ImGui::TextDisabled(tr("Cities: %u · Depots: %u","Городов: %u · Баз: %u"),unsigned(cache.cities.size()),cache.count);
     }
-    const auto available=RouteCargos(catalog,origin,market==1,state->trailer_cargos,all_cargos,
-                                    destination_city,destination_region,destination_id,receiver_allowed);
+    // The union of depot cargo lists is computed only when route constraints change.
+    auto cargo_key=std::make_tuple(state->session,market,all_cargos,origin_id,origin_city,origin_region,
+        destination_id,destination_city,destination_region,filtering,bounds.minimum,bounds.maximum,bounds.skill_maximum_km,distances);
+    static std::optional<decltype(cargo_key)> previous_cargo_key;
+    static std::vector<std::string> available;
+    if(market==1 || !previous_cargo_key || *previous_cargo_key!=cargo_key){
+        available=RouteCargos(catalog,origin,market==1,state->trailer_cargos,all_cargos,
+            destination_city,destination_region,destination_id,receiver_allowed,origin_city,origin_region);
+        previous_cargo_key.emplace(std::move(cargo_key));
+    }
     if(std::find(available.begin(),available.end(),cargo_id)==available.end())cargo_id.clear();
     ImGui::TextUnformatted(tr("Cargo","Груз"));
     std::vector<controls::Choice> cargo_choices;
     for(const auto& id:available)cargo_choices.push_back({id,cargo_label(id)});
     std::sort(cargo_choices.begin(),cargo_choices.end(),[](const auto& a,const auto& b){return a.name==b.name?a.id<b.id:a.name<b.name;});
+    if(!cargo_id.empty())cargo_choices.push_back({"",tr("All","Все")});
     random_combo("cargo",cargo_id,cargo_choices);
     if(!cargo_id.empty()){
         const auto selected=std::find_if(catalog.cargos.begin(),catalog.cargos.end(),

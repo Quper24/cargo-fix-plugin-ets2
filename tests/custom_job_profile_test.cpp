@@ -90,6 +90,11 @@ int wmain(int argc, wchar_t** argv) {
     CreationCode creation;
     if(!ResolveCreationCode(image.data(),image.size(),core,creation,error))std::fprintf(stderr,"Creation resolver: %s\n",error.c_str());
     Check(creation.base_slot && creation.base_factory && creation.owned_candidates && creation.free_event_node && creation.physical_update);
+    Check(creation.trailer_rng && creation.trailer_rng_return && creation.freight_truck_mass);
+    Check(image[creation.trailer_rng_return-5]==0xe8);
+    std::int32_t trailer_displacement=0;
+    std::memcpy(&trailer_displacement,image.data()+creation.trailer_rng_return-4,sizeof(trailer_displacement));
+    Check(static_cast<std::int64_t>(creation.trailer_rng_return)+trailer_displacement==creation.trailer_rng);
     CheckOwnedProbe(image,creation);
     image[creation.destinations]^=1;
     CreationCode rejected;

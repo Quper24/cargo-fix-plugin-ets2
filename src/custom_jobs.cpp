@@ -343,7 +343,7 @@ CreateResult ExecuteCreation(std::uintptr_t economy,std::uint64_t* receipt){
                 for(const auto& c:current->catalog.cargos)if(c.id==cargo){cargo=c.name;break;}
                 int km=0;
                 if(auto d=PreviewDistance(request->session,request->origin,request->destination))km=d->approximate?-int(d->km):int(d->km);
-                shared_jobs::RecordOrder(depot(request->origin)+" → "+depot(request->destination),cargo,current->american,km);
+                shared_jobs::RecordOrder(*request,depot(request->origin)+" → "+depot(request->destination),cargo,current->american,km);
             }catch(...){}
         }
 #endif

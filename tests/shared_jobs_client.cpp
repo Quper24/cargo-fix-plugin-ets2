@@ -197,10 +197,20 @@ int wmain(int argc, wchar_t** argv) {
     }
     if(std::wstring_view(argv[2])==L"history"){
         shared_jobs::SelectCompany(1);
-        for(int i=1;i<=55;i++)shared_jobs::RecordOrder("Город → База","груз "+std::to_string(i),false,100);
+        const auto path=std::filesystem::path(argv[1])/L"CargoControlHistory.json";
+        std::ofstream(path)<<"[\"19.12.2026 18:05 · ETS2 · Old route · Old cargo · ~1062 km\"]";
+        const custom_jobs::JobRequest request{7,custom_jobs::Market::OwnedTrailer,"company.volatile.tradeaux.berlin",
+            "cargo.apples","company.volatile.posped.prague",false,true};
+        shared_jobs::RecordOrder(request,"Город → База","груз 1",true,100);
+        const auto mixed=shared_jobs::OrderHistory();
+        if(mixed.size()!=2 || mixed[1].request || mixed[1].route!="Old route" || mixed[1].cargo!="Old cargo" || mixed[1].km!=-1062)return 1;
+        for(int i=2;i<=55;i++)shared_jobs::RecordOrder(request,"Город → База","груз "+std::to_string(i),true,100);
         auto rows=shared_jobs::OrderHistory();
-        return rows.size()==50&&rows.front().find("груз 55 ·")!=std::string::npos&&
-            rows.back().find("груз 6 ·")!=std::string::npos&&shared_jobs::LastCompany()==1?0:1;
+        return rows.size()==50 && rows.front().cargo=="груз 55" && rows.back().cargo=="груз 6" &&
+            rows.front().game=="ATS" && rows.front().request && rows.front().request->origin==request.origin &&
+            rows.front().request->destination==request.destination && rows.front().request->cargo==request.cargo &&
+            rows.front().request->market==request.market && rows.front().request->delivery_time_x4 &&
+            !rows.front().request->allow_replace && shared_jobs::LastCompany()==1?0:1;
     }
     if(!shared_jobs::Enabled()) {
         std::cerr << "Shared jobs endpoint did not load\n";

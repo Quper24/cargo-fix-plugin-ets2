@@ -27,8 +27,13 @@ int LastCompany();
 void SelectCompany(int number);
 bool LoadBadge(const Company& company);
 void OpenWebsite(const std::string& url);
-void RecordOrder(const std::string& route,const std::string& cargo,bool american,int km);
-std::vector<std::string> OrderHistory();
+struct HistoryOrder {
+    std::string date, game, route, cargo;
+    int km=0;
+    std::optional<custom_jobs::JobRequest> request;
+};
+void RecordOrder(const custom_jobs::JobRequest& request,const std::string& route,const std::string& cargo,bool american,int km);
+std::vector<HistoryOrder> OrderHistory();
 struct ConvoyJob {
     std::string id;
     Job job;

@@ -2,6 +2,8 @@
 #include "owned_offers.h"
 #include "custom_job_events.h"
 #include "delivery_time.h"
+#include "custom_job_names.h"
+#include <intrin.h>
 #include <MinHook.h>
 #include <Windows.h>
 #include <atomic>
@@ -21,6 +23,9 @@ BaseCandidates original_base=nullptr;
 Destinations original_destinations=nullptr;
 Schedule original_schedule=nullptr;
 Physical original_physical=nullptr;
+using TrailerRandom=std::uint32_t(__fastcall*)(std::uintptr_t);
+TrailerRandom original_trailer_random=nullptr;
+void* trailer_random_hook=nullptr;
 std::uintptr_t module=0;
 GameProfile core{};
 CreationCode code{};
@@ -38,6 +43,10 @@ struct Selection {
     bool delivery_time_x4=false;
     bool all_cargos=false;
     bool freight_cargo_candidate=false,freight_destination_candidate=false;
+    std::vector<std::uint32_t> trailer_choices;
+    std::uint32_t trailer_rows=0;
+    std::size_t trailer_pick=0;
+    std::uintptr_t freight_draft=0,freight_trailer=0;
     DirectRouteRow direct_route;
 };
 thread_local Selection* selected=nullptr;
@@ -47,6 +56,33 @@ bool Memory(std::uintptr_t address,void* out,std::size_t length){
     if(!ReadableMemory(address,length))return false;std::memcpy(out,reinterpret_cast<const void*>(address),length);return true;
 }
 template<class T> bool Get(std::uintptr_t address,T& value){return Read(Memory,address,value);}
+// Only the exact native trailer draw in the manually requested slot is redirected.
+std::uint32_t __fastcall TrailerRandomBridge(std::uintptr_t random){
+    Callback guard;
+    const auto caller=reinterpret_cast<std::uintptr_t>(_ReturnAddress());
+    const auto value=original_trailer_random(random);
+    if(!selected || selected->market!=Market::Freight || caller!=module+code.trailer_rng_return ||
+       selected->trailer_choices.empty())return value;
+    std::uint64_t rows=0;
+    if(!Get(selected->cargo+0xe0,rows) || rows!=selected->trailer_rows)return value;
+    const auto index=selected->trailer_choices[selected->trailer_pick++%selected->trailer_choices.size()];
+    return FreightTrailerDraw(index,selected->trailer_rows);
+}
+// Leave the shared random routine untouched during normal gameplay.
+struct TrailerDrawScope {
+    bool enabled=false;
+    explicit TrailerDrawScope(const Selection& selection){
+        if(trailer_random_hook && !selection.trailer_choices.empty() && selection.trailer_choices.size()<selection.trailer_rows){
+            const auto status=MH_EnableHook(trailer_random_hook);
+            enabled=status==MH_OK || status==MH_ERROR_ENABLED;
+            if(!enabled && logger)logger("Manual trailer selection hook could not be enabled; using native selection.");
+        }
+    }
+    ~TrailerDrawScope(){
+        if(enabled && MH_DisableHook(trailer_random_hook)!=MH_OK && logger)
+            logger("Manual trailer selection hook could not be disabled.");
+    }
+};
 bool Writable(std::uintptr_t address,std::size_t length){
     if(!address || !length || address>UINTPTR_MAX-length)return false;
     const auto end=address+length;
@@ -115,7 +151,11 @@ std::uint64_t __fastcall DestinationBridge(std::uintptr_t company,Vector* values
 }
 void __fastcall ScheduleBridge(std::uintptr_t scheduler,std::uintptr_t economy,std::uint32_t time,std::uintptr_t company,std::uint32_t slot){
     Callback guard;
-    if(selected && selected->market==Market::Freight && selected->origin==company && selected->slot==slot){selected->scheduled=true;return;}
+    if(selected && selected->market==Market::Freight && selected->origin==company && selected->slot==slot){
+        selected->scheduled=true;
+        if(selected->freight_draft)Get(selected->freight_draft+0x90,selected->freight_trailer);
+        return;
+    }
     original_schedule(scheduler,economy,time,company,slot);
 }
 void __fastcall PhysicalBridge(std::uintptr_t definition,std::uintptr_t economy,std::uint64_t slot){
@@ -280,6 +320,10 @@ CreateStatus Owned(std::uintptr_t economy,Selection& selection,const std::string
     return CreateStatus::Created;
 }
 CreateStatus Freight(std::uintptr_t economy,Selection& selection,const std::string& target,std::uint32_t now,std::uint32_t deadline,bool replace){
+    selection.physical=selection.scheduled=false;
+    selection.freight_cargo_candidate=selection.freight_destination_candidate=false;
+    selection.trailer_pick=0;
+    selection.freight_draft=selection.freight_trailer=0;
     auto* offers=reinterpret_cast<Vector*>(selection.origin+0x78);
     if(!ValidOfferVector(*offers)||!offers->count)return CreateStatus::NoSlot;
     std::vector<OfferState> states;
@@ -316,10 +360,14 @@ CreateStatus Freight(std::uintptr_t economy,Selection& selection,const std::stri
     InterlockedXor(reinterpret_cast<volatile LONG*>(created.value+8),0x60000000);
     InterlockedXor(reinterpret_cast<volatile LONG*>(created.value+8),0x60000000);
     SlotSwap temporary(address,created.value);
-    {SelectionScope scope(selection);
+    selection.freight_draft=created.value;
+    {SelectionScope scope(selection);TrailerDrawScope draw(selection);
         reinterpret_cast<void(__fastcall*)(std::uintptr_t,std::uintptr_t,std::uint32_t,std::uint64_t,bool)>(module+code.base_slot)(selection.origin,economy,now,selection.slot,false);
     }
+    selection.freight_draft=0;
     if(!selection.scheduled || !Matches(created.value,selection.cargo,target,now)){
+        std::uint64_t trailers=0;
+        Get(selection.cargo+0xe0,trailers);
         if(logger){
             OfferIdentity identity;
             const bool readable=ReadOfferIdentity(created.value,identity);
@@ -332,8 +380,18 @@ CreateStatus Freight(std::uintptr_t economy,Selection& selection,const std::stri
                 ", scheduled="+std::to_string(selection.scheduled)+", identity="+std::to_string(readable)+
                 ", cargo_match="+std::to_string(readable && identity.cargo==selection.cargo)+
                 ", destination_match="+std::to_string(readable && identity.destination==target)+
-                ", valid_expiry="+std::to_string(valid_expiry)+", units="+std::to_string(units)+".";
+                ", valid_expiry="+std::to_string(valid_expiry)+", units="+std::to_string(units)+
+                ", trailer_candidates="+std::to_string(trailers)+".";
             logger(message.c_str());
+            float cargo_volume=0,cargo_mass=0,trailer_volume=0,trailer_limit=0,chassis=0,body=0;
+            const auto trailer=selection.freight_trailer;
+            if(trailer && Get(selection.cargo+0x98,cargo_volume) && Get(selection.cargo+0x9c,cargo_mass) &&
+               Get(trailer+0x40,trailer_volume) && Get(trailer+0x30,trailer_limit) &&
+               Get(trailer+0x38,chassis) && Get(trailer+0x34,body)){
+                logger(("Freight rejected trailer: cargo_volume="+std::to_string(cargo_volume)+
+                    ", cargo_mass="+std::to_string(cargo_mass)+", trailer_volume="+std::to_string(trailer_volume)+
+                    ", trailer_payload="+std::to_string(trailer_limit-chassis-body)+".").c_str());
+            }
         }
         return CreateStatus::GenerationFailed;
     }
@@ -363,12 +421,21 @@ bool Initialize(std::uintptr_t base,const GameProfile& profile,const CreationCod
        !AddHook(code.schedule,reinterpret_cast<void*>(ScheduleBridge),original_schedule)||
        !AddHook(code.physical_update,reinterpret_cast<void*>(PhysicalBridge),original_physical)){Shutdown();return false;}
     for(auto* target:hooks)if(MH_EnableHook(target)!=MH_OK){Shutdown();return false;}
+    if(code.trailer_rng && code.trailer_rng_return){
+        auto* target=reinterpret_cast<void*>(module+code.trailer_rng);
+        if(MH_CreateHook(target,reinterpret_cast<void*>(TrailerRandomBridge),reinterpret_cast<void**>(&original_trailer_random))==MH_OK)
+            trailer_random_hook=target;
+    }
+    if(logger)logger(trailer_random_hook?"Manual Freight trailer filtering ready.":"Manual Freight trailer filtering unavailable; using native selection.");
     initialized=true;if(logger)logger("Targeted native job creation enabled; candidate filters are scoped to one request/thread.");return true;
 }
 void Shutdown(){
     initialized=false;
     for(auto* target:hooks)MH_DisableHook(target);
+    if(trailer_random_hook)MH_DisableHook(trailer_random_hook);
     while(callbacks.load())Sleep(1);
+    if(trailer_random_hook)MH_RemoveHook(trailer_random_hook);
+    trailer_random_hook=nullptr;original_trailer_random=nullptr;
     for(auto* target:hooks)MH_RemoveHook(target);
     hooks.clear();original_owned=nullptr;original_base=nullptr;original_destinations=nullptr;original_schedule=nullptr;original_physical=nullptr;
     module=0;core={};code={};backend={};logger=nullptr;
@@ -411,8 +478,27 @@ CreateResult Execute(std::uintptr_t economy,std::uintptr_t pools,const JobReques
     selection.delivery_time_x4=request.delivery_time_x4;
     selection.all_cargos=request.all_cargos;
     if(!LiveSelection(economy,pools,request,selection,target))return result(CreateStatus::InvalidSelection);
-    if(request.market==Market::Freight && FreightTrailerUnavailable(Memory,selection.cargo))
-        return result(CreateStatus::FreightTrailerUnavailable);
+    if(request.market==Market::Freight){
+        if(FreightTrailerUnavailable(Memory,selection.cargo))return result(CreateStatus::FreightTrailerUnavailable);
+        if(trailer_random_hook){
+            auto country=[&](std::uintptr_t company){
+                std::uintptr_t city=0;std::string id;
+                if(!Get(company+0x100,city))return std::uintptr_t{0};
+                return CityRegion(Memory,pools,city,id);
+            };
+            float truck_mass=0;
+            if(code.freight_truck_mass)Get(module+code.freight_truck_mass,truck_mass);
+            auto choices=FreightTrailerChoices(Memory,selection.cargo,country(selection.origin),country(selection.destination),truck_mass);
+            std::uint64_t rows=0;
+            if(choices && Get(selection.cargo+0xe0,rows) && rows<=1024){
+                if(logger)logger(("Manual Freight trailer candidates: "+std::to_string(choices->size())+
+                    "/"+std::to_string(rows)+", cargo="+request.cargo+", truck_mass="+std::to_string(truck_mass)+".").c_str());
+                if(choices->empty())return result(CreateStatus::FreightTrailerUnavailable);
+                selection.trailer_rows=static_cast<std::uint32_t>(rows);
+                selection.trailer_choices=std::move(*choices);
+            }
+        }
+    }
     if(logger)logger(("Targeted native request: source="+request.origin+", cargo="+request.cargo+", destination="+request.destination+
         ", market="+std::to_string(static_cast<int>(request.market))+", all_cargos="+std::to_string(request.all_cargos)+".").c_str());
     std::uint32_t now=0;
@@ -443,7 +529,8 @@ CreateResult Execute(std::uintptr_t economy,std::uintptr_t pools,const JobReques
     }
     if(approximate_distance && logger)logger(("Direct job uses approximate distance="+std::to_string(selection.direct_route.distance)+
         " km; ferry data unavailable; source="+request.origin+", destination="+request.destination+".").c_str());
-    const auto status=request.market==Market::OwnedTrailer?Owned(economy,selection,target,now,deadline):Freight(economy,selection,target,now,deadline,request.allow_replace);
+    const auto status=request.market==Market::OwnedTrailer?Owned(economy,selection,target,now,deadline):
+        Freight(economy,selection,target,now,deadline,request.allow_replace);
     if(logger){const auto message="Targeted creation result="+std::to_string(static_cast<int>(status))+", origin="+request.origin+", cargo="+request.cargo+", destination="+request.destination+", market="+std::to_string(static_cast<int>(request.market))+".";logger(message.c_str());}
     return result(status);
 }

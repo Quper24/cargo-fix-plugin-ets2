@@ -144,7 +144,7 @@ bool CheckInstruction(const Image& image, const Instruction& ins, std::uint32_t 
 }
 
 bool Match(const Image& image, const Signature& signature, std::uint32_t start,
-           bool block, std::vector<Reference>& references) {
+           bool block, std::vector<Reference>& references,std::vector<std::uint32_t>* matched_addresses=nullptr) {
     references.clear();
     std::vector<std::uint32_t> addresses(signature.count, 0);
     if (block) {
@@ -184,6 +184,7 @@ bool Match(const Image& image, const Signature& signature, std::uint32_t start,
     std::sort(ranges.begin(), ranges.end());
     for (std::size_t n = 1; n < ranges.size(); ++n)
         if (std::uint64_t(ranges[n-1].first) + ranges[n-1].second > ranges[n].first) return false;
+    if(matched_addresses)*matched_addresses=std::move(addresses);
     return true;
 }
 
@@ -356,6 +357,7 @@ bool ResolveCreationCode(const unsigned char* bytes,std::size_t size,const GameP
     std::vector<std::uint32_t> resolved(std::size(signatures),0),symbols(symbol_count,0);
     resolved[generator_index]=core.generator;resolved[fill_index]=core.fill_company;
     resolved[clear_company_index]=core.clear_company;resolved[schedule_index]=core.schedule-9;
+    std::vector<std::uint32_t> base_slot_addresses;
     resolved[refill_index]=core.refill;resolved[clear_vector_index]=core.clear_vector;
     std::vector<bool> checked(resolved.size(),false);
     std::vector<Reference> references;
@@ -365,7 +367,7 @@ bool ResolveCreationCode(const unsigned char* bytes,std::size_t size,const GameP
         for(std::size_t n=0;n<resolved.size();++n){
             if(!resolved[n] || checked[n])continue;
             if(!std::binary_search(image.starts.begin(),image.starts.end(),resolved[n]) ||
-                !Match(image,signatures[n],resolved[n],false,references)){
+                !Match(image,signatures[n],resolved[n],false,references,n==base_slot_index?&base_slot_addresses:nullptr)){
                 reason=std::string("incompatible creation function: ")+signatures[n].name;return false;
             }
             checked[n]=true;progress=true;
@@ -390,6 +392,14 @@ bool ResolveCreationCode(const unsigned char* bytes,std::size_t size,const GameP
     }
     out={resolved[owned_candidates_index],resolved[base_candidates_index],resolved[destinations_index],resolved[base_slot_index],
          resolved[base_factory_index],resolved[schedule_index],resolved[free_event_node_index],resolved[physical_update_index],index,array,prefix};
+    // The validated base-slot graph identifies the random draw used only for trailer rows.
+    constexpr unsigned trailer_draw=673,truck_mass_symbol=8,random_symbol=13;
+    if(base_slot_addresses.size()>trailer_draw && image.Code(symbols[random_symbol]) &&
+       image.In(symbols[truck_mass_symbol],sizeof(float),IMAGE_SCN_MEM_READ)){
+        out.trailer_rng=symbols[random_symbol];
+        out.trailer_rng_return=base_slot_addresses[trailer_draw]+5;
+        out.freight_truck_mass=symbols[truck_mass_symbol];
+    }
     return true;
 }
 bool ResolveDeliveryTimeCode(const unsigned char* bytes,std::size_t size,const CreationCode& creation,DeliveryTimeCode& out,std::string& reason){

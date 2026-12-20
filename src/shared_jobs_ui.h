@@ -43,7 +43,7 @@ struct State {
     bool share_pickup=false;
     std::string received_leg,badge_key,badge_pixels;
     bool history_open=false;
-    std::vector<std::string> history;
+    std::vector<HistoryOrder> history;
     std::optional<Status> convoy_error;
     std::optional<Status> logistic_error;
     std::vector<Company> managed_companies;
@@ -1607,7 +1607,8 @@ inline void DrawImport(const custom_jobs::View& view,float scale,bool russian,
         return;
     }
     using custom_jobs::Market;
-    custom_jobs::JobRequest freight{view.session,Market::Freight,job.origin,job.cargo,job.destination,state.replace};
+    const bool from_convoy=state.page==State::Page::Convoys;
+    custom_jobs::JobRequest freight{view.session,Market::Freight,job.origin,job.cargo,job.destination,from_convoy || state.replace};
     freight.all_cargos=job.all_cargos;
     freight.delivery_time_x4=job.delivery_time_x4;
     auto owned=freight;
@@ -1623,7 +1624,9 @@ inline void DrawImport(const custom_jobs::View& view,float scale,bool russian,
            "На рынке грузоперевозок эти базы не могут отправить или принять этот груз.");
     if(!freight_ready)
         ImGui::TextWrapped("%s",freight_reason);
-    if(freight_ready && state.replace)
+    if(freight_ready && from_convoy)
+        ImGui::TextWrapped("%s",tr("One existing offer may be replaced automatically.","Одно существующее предложение может быть заменено автоматически."));
+    else if(freight_ready && state.replace)
         ImGui::TextWrapped("%s",tr("Adding to the Freight Market requires replacing one offer at the origin.",
                                    "Для добавления на рынок грузоперевозок потребуется заменить одно предложение на базе отправления."));
 
@@ -1646,7 +1649,7 @@ inline void DrawImport(const custom_jobs::View& view,float scale,bool russian,
             else controls::Hint(tr("This cargo does not fit the attached trailer.","Этот груз не подходит для подключённого прицепа."));
         }
     };
-    import_button(state.replace ? tr("Replace and add to Freight Market","Заменить и добавить в грузоперевозки")
+    import_button(!from_convoy && state.replace ? tr("Replace and add to Freight Market","Заменить и добавить в грузоперевозки")
                                 : tr("Add to Freight Market","Добавить в грузоперевозки"),Market::Freight,freight_ready);
     {
         controls::PrimaryFont weight;
